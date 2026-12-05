@@ -1,0 +1,16 @@
+[package]
+name = "ember"
+version = "1.0.0"
+edition = "2024"
+description = "Windows native performance profiler ♨️"
+
+[dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Performance",
+] }
+anyhow = "1.0.105"
