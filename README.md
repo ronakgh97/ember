@@ -1,1 +1,1 @@
-**ember** - minimal windows PMC counter reader via ETW logging system ♨️
+**ember** - minimal windows PMC counter reader via ETW logging system ♨️ (only works reliably on Intel CPUs I think)
