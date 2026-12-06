@@ -1,1 +1,1 @@
-**ember** - minimal windows native performance profiler ♨️
+**ember** - minimal windows PMC counter reader via ETW logging system ♨️

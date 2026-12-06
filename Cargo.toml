@@ -2,7 +2,7 @@
 name = "ember"
 version = "1.0.0"
 edition = "2024"
-description = "Windows native performance profiler ♨️"
+description = "Minimal windows profiler using ETW system"
 
 [dependencies]
 windows = { version = "0.101.0", features = [
@@ -12,5 +12,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
     "Win32_System_Performance",
+    "Win32_System_Time",
+    "Win32_Security",
 ] }
 anyhow = "1.0.105"
