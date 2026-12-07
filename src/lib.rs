@@ -152,12 +152,11 @@ pub fn consume(state: *mut PMCState) -> Result<JoinHandle<()>> {
 
 #[repr(C)]
 #[derive(Debug, Clone)]
-pub struct SessionDropGuard {
-    handle: CONTROLTRACE_HANDLE,
-}
+pub struct SessionDropGuard(pub CONTROLTRACE_HANDLE);
+
 impl Drop for SessionDropGuard {
     fn drop(&mut self) {
-        let _ = stop(self.handle);
+        let _ = stop(self.0);
     }
 }
 
@@ -177,6 +176,17 @@ pub struct PMCState {
     target_tids: HashSet<u32>, // tids of threads belonging/contributing to the process launched
     prev_reading: HashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
     total_readings: Vec<u64>,             // total readings to our process, per PMC
+}
+
+impl Default for PMCState {
+    fn default() -> Self {
+        Self {
+            target_pid: None,
+            target_tids: HashSet::with_capacity(PMCS.len()),
+            prev_reading: HashMap::with_capacity(PMCS.len()),
+            total_readings: vec![0u64; PMCS.len()],
+        }
+    }
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/etw/process-v2-typegroup1
