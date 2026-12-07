@@ -1,15 +1,19 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::thread::JoinHandle;
 use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, ControlTraceW, EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-    EVENT_TRACE_SYSTEM_LOGGER_MODE, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
+    EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_THREAD,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TracePmcCounterListInfo,
+    TracePmcEventListInfo, TraceSetInformation, WNODE_FLAG_TRACED_GUID,
 };
 #[allow(unused)]
 use windows::Win32::System::Performance::*;
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 #[derive(Debug, Clone, Copy)]
 struct PMCounter {
@@ -83,6 +87,81 @@ pub fn start() -> Result<CONTROLTRACE_HANDLE> {
 }
 
 #[inline]
+pub fn configure(handler: CONTROLTRACE_HANDLE) -> Result<()> {
+    // attach the PMC counters to cswtich events only
+    let ev = [CLASSIC_EVENT_ID {
+        EventGuid: THREAD,
+        Type: 36,
+        Reserved: [0; 7],
+    }];
+    let ids: Vec<u32> = PMCS.iter().map(|c| c.id).collect();
+    unsafe {
+        TraceSetInformation(
+            handler,
+            TracePmcCounterListInfo,
+            ids.as_ptr().cast(),
+            (ids.len() * 4) as u32,
+        )
+        .ok()?;
+        TraceSetInformation(
+            handler,
+            TracePmcEventListInfo,
+            ev.as_ptr().cast(),
+            size_of_val(&ev) as u32,
+        )
+        .ok()?;
+    }
+
+    Ok(())
+}
+
+#[inline]
+pub fn consume(state: *mut PMCState) -> Result<JoinHandle<()>> {
+    let state_addr = state as usize;
+    let session_name = &*SESSION_NAME; // can't get mut ref to static
+    let mut session_name = session_name.clone(); // move into thread
+    let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
+
+    // set up a blocking thread to receive events from the kernel
+    let worker = std::thread::spawn(move || unsafe {
+        let mut log = EVENT_TRACE_LOGFILEW::default();
+        log.LoggerName = PWSTR(session_name.as_mut_ptr());
+        log.Anonymous1.ProcessTraceMode =
+            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        log.Anonymous2.EventRecordCallback = Some(on_event);
+        log.Context = state_addr as *mut _;
+
+        let handler = OpenTraceW(&mut log);
+        if handler.Value == u64::MAX {
+            tx.send(Err(anyhow!("failed to OpenTraceW")))
+                .expect("failed to send error from consumer thread");
+            return;
+        }
+        tx.send(Ok(()))
+            .expect("failed to send success from consumer thread");
+
+        // receive events until the session stops
+        let _ = ProcessTrace(&[handler], None, None);
+        let _ = CloseTrace(handler);
+    });
+
+    // wait for "start" or an error
+    rx.recv()??;
+    Ok(worker)
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct SessionDropGuard {
+    handle: CONTROLTRACE_HANDLE,
+}
+impl Drop for SessionDropGuard {
+    fn drop(&mut self) {
+        let _ = stop(self.handle);
+    }
+}
+
+#[inline]
 pub fn stop(h: CONTROLTRACE_HANDLE) -> Result<()> {
     let props = unsafe { &mut *(EVENT_PROPS.as_ptr() as *mut EVENT_TRACE_PROPERTIES) };
     unsafe {
@@ -93,7 +172,7 @@ pub fn stop(h: CONTROLTRACE_HANDLE) -> Result<()> {
 
 #[repr(C)]
 #[derive(Debug, Clone)]
-struct PMCState {
+pub struct PMCState {
     target_pid: Option<u32>,              // pid of the process launched
     target_tids: HashSet<u32>, // tids of threads belonging/contributing to the process launched
     prev_reading: HashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
@@ -126,6 +205,7 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
             } else {
                 state.target_tids.remove(&tid); // ID got recycled by another process
             }
+            // opcode=32 means cswitch
         } else if class == THREAD && opcode == 36 {
             let outgoing_tid = read_u32(4); // new thread is at 0, old thread at 4
             on_context_switch(r, state, outgoing_tid);
