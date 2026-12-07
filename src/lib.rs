@@ -8,28 +8,83 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_THREAD,
     EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
     EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TracePmcCounterListInfo,
-    TracePmcEventListInfo, TraceSetInformation, WNODE_FLAG_TRACED_GUID,
+    PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO, ProcessTrace, StartTraceW,
+    TracePmcCounterListInfo, TracePmcEventListInfo, TraceProfileSourceListInfo,
+    TraceQueryInformation, TraceSetInformation, WNODE_FLAG_TRACED_GUID,
 };
 #[allow(unused)]
 use windows::Win32::System::Performance::*;
 use windows::core::{GUID, PCWSTR, PWSTR};
 
-#[derive(Debug, Clone, Copy)]
-struct PMCounter {
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct PmcSource {
     id: u32,
-    name: &'static str,
+    label: String,
 }
-// TODO: query these at runtime using `TraceQueryInformation`
-#[rustfmt::skip]
-const PMCS: [PMCounter; 6] = [
-    PMCounter { id: 25, name: "cycles" },
-    PMCounter { id: 26, name: "instructions" },
-    PMCounter { id: 28, name: "llc-refs" },
-    PMCounter { id: 29, name: "llc-misses" },
-    PMCounter { id: 30, name: "branches" },
-    PMCounter { id: 31, name: "branch-misses" },
+const PMCS_LABEL: [&str; 6] = [
+    "UnhaltedCoreCycles",
+    "InstructionRetired",
+    "LLCReference",
+    "LLCMisses",
+    "BranchInstructionRetired",
+    "BranchMispredictsRetired",
 ];
+
+#[inline]
+pub fn available_pmcs() -> Result<Vec<PmcSource>> {
+    unsafe {
+        let h = CONTROLTRACE_HANDLE::default();
+        let mut len = 0u32;
+        let _ = TraceQueryInformation(
+            h,
+            TraceProfileSourceListInfo,
+            std::ptr::null_mut(),
+            0,
+            Some(&mut len), // get required buffer size on first fail
+        );
+        let mut buf = vec![0u64; (len as usize).div_ceil(align_of::<PROFILE_SOURCE_INFO>())];
+        TraceQueryInformation(
+            h,
+            TraceProfileSourceListInfo,
+            buf.as_mut_ptr().cast(),
+            len,
+            Some(&mut len),
+        )
+        .ok()?;
+
+        let mut srcs = vec![];
+        let mut p = buf.as_ptr() as *const u8;
+        loop {
+            let e = &*(p as *const PROFILE_SOURCE_INFO);
+            srcs.push(PmcSource {
+                id: e.Source,
+                label: PCWSTR(e.Description.as_ptr()).to_string()?,
+            });
+            if e.NextEntryOffset == 0 {
+                break;
+            }
+            p = p.add(e.NextEntryOffset as usize);
+        }
+        Ok(srcs)
+    }
+}
+#[inline]
+pub fn resolve_pmcs(src: &[PmcSource]) -> Result<Vec<PmcSource>> {
+    let mut pmcs = Vec::with_capacity(src.len());
+
+    // keep only the PMCs we care about, in the order we care about them
+    for label in PMCS_LABEL {
+        let Some(pmc) = src.iter().find(|pmc| pmc.label == label) else {
+            return Err(anyhow!("pmc source '{label}' not found"));
+        };
+        pmcs.push(PmcSource {
+            id: pmc.id,
+            label: label.to_string(),
+        });
+    }
+    Ok(pmcs)
+}
 
 // event tracing identifiers for process and thread events
 const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
@@ -57,7 +112,7 @@ static EVENT_PROPS: LazyLock<Vec<u64>> = LazyLock::new(|| {
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1; // QPC clock resolution
     props.BufferSize = 1536;
-    props.MinimumBuffers = 64;
+    props.MinimumBuffers = 96;
     props.MaximumBuffers = 256;
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
     props.EnableFlags =
@@ -87,14 +142,14 @@ pub fn start() -> Result<CONTROLTRACE_HANDLE> {
 }
 
 #[inline]
-pub fn configure(handler: CONTROLTRACE_HANDLE) -> Result<()> {
+pub fn configure(handler: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
     // attach the PMC counters to cswtich events only
     let ev = [CLASSIC_EVENT_ID {
         EventGuid: THREAD,
         Type: 36,
         Reserved: [0; 7],
     }];
-    let ids: Vec<u32> = PMCS.iter().map(|c| c.id).collect();
+    let ids: Vec<u32> = pmcs.iter().map(|c| c.id).collect();
     unsafe {
         TraceSetInformation(
             handler,
@@ -124,12 +179,14 @@ pub fn consume(state: *mut PMCState) -> Result<JoinHandle<()>> {
 
     // set up a blocking thread to receive events from the kernel
     let worker = std::thread::spawn(move || unsafe {
-        let mut log = EVENT_TRACE_LOGFILEW::default();
-        log.LoggerName = PWSTR(session_name.as_mut_ptr());
+        let mut log = EVENT_TRACE_LOGFILEW {
+            LoggerName: PWSTR(session_name.as_mut_ptr()),
+            Context: state_addr as *mut core::ffi::c_void,
+            ..Default::default()
+        };
         log.Anonymous1.ProcessTraceMode =
             PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         log.Anonymous2.EventRecordCallback = Some(on_event);
-        log.Context = state_addr as *mut _;
 
         let handler = OpenTraceW(&mut log);
         if handler.Value == u64::MAX {
@@ -179,7 +236,11 @@ pub struct PMCState {
 }
 
 #[inline]
-pub fn finalize(state: PMCState, target_pid: u32) -> Result<Vec<(String, u64)>> {
+pub fn finalize(
+    state: PMCState,
+    pmcs: Vec<PmcSource>,
+    target_pid: u32,
+) -> Result<Vec<(String, u64)>> {
     if state.target_pid.is_none() || state.target_pid != Some(target_pid) {
         return Err(anyhow!("target process did not start or was not detected"));
     }
@@ -187,10 +248,10 @@ pub fn finalize(state: PMCState, target_pid: u32) -> Result<Vec<(String, u64)>> 
         return Err(anyhow!("no threads contributed to the target process"));
     }
 
-    Ok(PMCS
-        .iter()
+    Ok(pmcs
+        .iter() // order of PMCs is preserved from the order in which they were requested
         .enumerate()
-        .map(|(i, c)| (c.name.to_string(), state.total_readings[i]))
+        .map(|(i, c)| (c.label.to_string(), state.total_readings[i]))
         .collect())
 }
 
@@ -198,9 +259,9 @@ impl Default for PMCState {
     fn default() -> Self {
         Self {
             target_pid: None,
-            target_tids: HashSet::with_capacity(PMCS.len()),
-            prev_reading: HashMap::with_capacity(PMCS.len()),
-            total_readings: vec![0u64; PMCS.len()],
+            target_tids: HashSet::with_capacity(PMCS_LABEL.len()),
+            prev_reading: HashMap::with_capacity(PMCS_LABEL.len()),
+            total_readings: vec![0u64; PMCS_LABEL.len()],
         }
     }
 }
@@ -218,14 +279,19 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         let read_u32 = |offset: usize| (data.add(offset) as *const u32).read_unaligned();
 
         if class == PROCESS && opcode == 1 {
+            // TODO: this is bit hacky
             // process start: is it the exe WE launched?
             let (pid, parent_pid) = (read_u32(8), read_u32(12));
+            // if the parent process is us,
+            // then this is the process we launched and want to monitor
             if parent_pid == std::process::id() {
                 state.target_pid = Some(pid);
             }
         } else if class == THREAD && opcode == 1 {
             // thread start: does it belong to our exe?
             let (pid, tid) = (read_u32(0), read_u32(4));
+            // if the thread belongs to our target process,
+            // add it to the set of threads we care about
             if state.target_pid == Some(pid) {
                 state.target_tids.insert(tid);
             } else {

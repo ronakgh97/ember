@@ -1,9 +1,5 @@
 use anyhow::Result;
-use ember::{PMCState, SessionDropGuard, stop};
-use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, PROFILE_SOURCE_INFO, TraceProfileSourceListInfo, TraceQueryInformation,
-};
-use windows::core::PCWSTR;
+use ember::{PMCState, SessionDropGuard, available_pmcs, resolve_pmcs, stop};
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os();
@@ -14,11 +10,12 @@ fn main() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing target exe"))?;
     let args = args.collect::<Vec<_>>();
 
+    let pmcs = resolve_pmcs(&available_pmcs()?)?;
     let state = Box::into_raw(Box::new(PMCState::default()));
 
-    let session_handler = ember::start()?;
-    let _guard = SessionDropGuard(session_handler);
-    ember::configure(session_handler)?;
+    let session = ember::start()?;
+    let _guard = SessionDropGuard(session);
+    ember::configure(session, &pmcs)?;
 
     let consumer = ember::consume(state)?;
 
@@ -29,51 +26,28 @@ fn main() -> Result<()> {
     let target_pid = target.id();
     let _status = target.wait()?;
 
-    stop(session_handler)?;
+    stop(session)?;
     consumer
         .join()
         .map_err(|e| anyhow::anyhow!("failed to join consumer thread: {:?}", e))?;
 
     let s = unsafe { Box::from_raw(state) };
+    let pmcs = ember::finalize(*s, pmcs, target_pid)?;
 
-    let pmcs = ember::finalize(*s, target_pid)?;
+    let cycles = pmcs[0].1;
+    let instructions = pmcs[1].1;
+    let llc_ref = pmcs[2].1;
+    let llc_miss = pmcs[3].1;
+    let branch_instructions = pmcs[4].1;
+    let branch_misses = pmcs[5].1;
 
-    println!("{:?}", pmcs);
+    let ipc = instructions as f64 / cycles as f64;
+    let llc_miss_rate = llc_miss as f64 / llc_ref as f64 * 100.0;
+    let branch_miss_rate = branch_misses as f64 / branch_instructions as f64 * 100.0;
+
+    println!("instructions/cycles: {ipc:.2}");
+    println!("llc-miss rate: {llc_miss_rate:.2}%");
+    println!("branch-miss rate: {branch_miss_rate:.2}%");
+
     Ok(())
-}
-
-#[allow(unused)]
-fn available_pmc_src() -> Result<Vec<(u32, String)>> {
-    unsafe {
-        let h = CONTROLTRACE_HANDLE::default();
-        let mut len = 0u32;
-        let _ = TraceQueryInformation(
-            h,
-            TraceProfileSourceListInfo,
-            std::ptr::null_mut(),
-            0,
-            Some(&mut len),
-        );
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        TraceQueryInformation(
-            h,
-            TraceProfileSourceListInfo,
-            buf.as_mut_ptr().cast(),
-            len,
-            Some(&mut len),
-        )
-        .ok()?;
-
-        let mut srcs = vec![];
-        let mut p = buf.as_ptr() as *const u8;
-        loop {
-            let e = &*(p as *const PROFILE_SOURCE_INFO);
-            srcs.push((e.Source, PCWSTR(e.Description.as_ptr()).to_string()?));
-            if e.NextEntryOffset == 0 {
-                break;
-            }
-            p = p.add(e.NextEntryOffset as usize);
-        }
-        Ok(srcs)
-    }
 }
