@@ -178,6 +178,22 @@ pub struct PMCState {
     total_readings: Vec<u64>,             // total readings to our process, per PMC
 }
 
+#[inline]
+pub fn finalize(state: PMCState, target_pid: u32) -> Result<Vec<(String, u64)>> {
+    if state.target_pid.is_none() || state.target_pid != Some(target_pid) {
+        return Err(anyhow!("target process did not start or was not detected"));
+    }
+    if state.target_tids.is_empty() {
+        return Err(anyhow!("no threads contributed to the target process"));
+    }
+
+    Ok(PMCS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.to_string(), state.total_readings[i]))
+        .collect())
+}
+
 impl Default for PMCState {
     fn default() -> Self {
         Self {

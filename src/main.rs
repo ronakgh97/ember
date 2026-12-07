@@ -22,9 +22,12 @@ fn main() -> Result<()> {
 
     let consumer = ember::consume(state)?;
 
-    let mut child = std::process::Command::new(exe).args(args).spawn()?;
-    let child_pid = child.id();
-    let status = child.wait()?;
+    let mut target = std::process::Command::new(exe)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let target_pid = target.id();
+    let _status = target.wait()?;
 
     stop(session_handler)?;
     consumer
@@ -33,8 +36,9 @@ fn main() -> Result<()> {
 
     let s = unsafe { Box::from_raw(state) };
 
-    dbg!(s);
+    let pmcs = ember::finalize(*s, target_pid)?;
 
+    println!("{:?}", pmcs);
     Ok(())
 }
 
