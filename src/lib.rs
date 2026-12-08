@@ -71,7 +71,7 @@ pub fn available_pmcs() -> Result<Vec<PmcSource>> {
 }
 #[inline]
 pub fn resolve_pmcs(src: &[PmcSource]) -> Result<Vec<PmcSource>> {
-    let mut pmcs = Vec::with_capacity(src.len());
+    let mut pmcs = Vec::with_capacity(PMCS_LABEL.len());
 
     // keep only the PMCs we care about, in the order we care about them
     for label in PMCS_LABEL {
@@ -276,6 +276,7 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         let class = r.EventHeader.ProviderId; // PROCESS or THREAD
         let opcode = r.EventHeader.EventDescriptor.Opcode; // what operation is happening (start, end, etc.)
         let data = r.UserData as *const u8;
+        // TODO: offsets parsing is x64 only
         let read_u32 = |offset: usize| (data.add(offset) as *const u32).read_unaligned();
 
         if class == PROCESS && opcode == 1 {
@@ -331,8 +332,8 @@ unsafe fn on_context_switch(r: &EVENT_RECORD, state: &mut PMCState, outgoing_tid
                             state.total_readings[k] += now(k).wrapping_sub(prev[k]);
                         }
                     }
-                    for k in 0..n {
-                        prev[k] = now(k);
+                    for (k, v) in prev.iter_mut().enumerate().take(n) {
+                        *v = now(k);
                     } // every switch refreshes the snapshot
                 }
                 None => {

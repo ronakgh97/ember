@@ -8,11 +8,6 @@ description = "Minimal windows profiler using ETW system"
 name = "ember"
 path = "src/main.rs"
 
-[[bench]]
-name = "foo"
-path = "bench/foo.rs"
-harness = false
-
 [dependencies]
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
