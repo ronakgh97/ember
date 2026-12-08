@@ -2,14 +2,16 @@
 
 ```shell
 sudo ember target\x86_64-pc-windows-msvc\release\examples\foo.exe
-instructions/cycles: 0.06
-llc-miss rate: 83.74%
-branch-miss rate: 17.24%
+instruction/cycle: 0.08
+branch/instruction: 0.22
+llc-miss rate: 81.15%
+branch-miss rate: 11.37%
 
 sudo ember target\x86_64-pc-windows-msvc\release\examples\bar.exe
-instructions/cycles: 1.84
-llc-miss rate: 70.06%
-branch-miss rate: 0.08%
+instruction/cycle: 1.94
+branch/instruction: 0.07
+llc-miss rate: 68.30%
+branch-miss rate: 0.06%
 ```
 
 Few caveats:

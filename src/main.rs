@@ -42,10 +42,14 @@ fn main() -> Result<()> {
     let branch_misses = pmcs[5].1;
 
     let ipc = instructions as f64 / cycles as f64;
+    let bpi = branch_instructions as f64 / instructions as f64;
+
     let llc_miss_rate = llc_miss as f64 / llc_ref as f64 * 100.0;
     let branch_miss_rate = branch_misses as f64 / branch_instructions as f64 * 100.0;
 
-    println!("instructions/cycles: {ipc:.2}");
+    println!("instruction/cycle: {ipc:.2}");
+    println!("branch/instruction: {bpi:.2}");
+
     println!("llc-miss rate: {llc_miss_rate:.2}%");
     println!("branch-miss rate: {branch_miss_rate:.2}%");
 

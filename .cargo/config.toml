@@ -2,6 +2,7 @@
 jobs = 24
 target = "x86_64-pc-windows-msvc" # or "x86_64-pc-windows-gnu"
 rustflags = [
-    "-C", "target-cpu=native",
+    # "-C", "target-cpu=native",
     "-C", "opt-level=3",
+    "-C", "codegen-units=1",
 ]
