@@ -107,6 +107,8 @@ static EVENT_PROPS: LazyLock<Vec<u64>> = LazyLock::new(|| {
 
     let required_size = props_size.div_ceil(align_of::<EVENT_TRACE_PROPERTIES>());
     let mut buf = vec![0u64; required_size];
+
+    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties
     let props = unsafe { &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
     props.Wnode.BufferSize = props_size as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;

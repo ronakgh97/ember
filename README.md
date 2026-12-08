@@ -1,17 +1,23 @@
 **ember** - minimal windows PMC counter reader via ETW logging system ♨️
 
-```shell
-sudo ember target\x86_64-pc-windows-msvc\release\examples\foo.exe
-instruction/cycle: 0.08
-branch/instruction: 0.22
-llc-miss rate: 81.15%
-branch-miss rate: 11.37%
+[Download](https://pub-58a0d60ceb7847b383828ba0e0be234b.r2.dev/ember.exe) | [Checksum](https://pub-58a0d60ceb7847b383828ba0e0be234b.r2.dev/ember.sha256)
 
+```shell
 sudo ember target\x86_64-pc-windows-msvc\release\examples\bar.exe
-instruction/cycle: 1.94
-branch/instruction: 0.07
-llc-miss rate: 68.30%
-branch-miss rate: 0.06%
+
+instruction/cycle: 1.93
+branch/instruction: 0.08
+cpu-time: 0.67s (user: 0.56s, kernel: 0.11s)
+llc-miss rate: 64.80%
+branch-miss rate: 0.08%
+
+sudo ember target\x86_64-pc-windows-msvc\release\examples\foo.exe
+
+instruction/cycle: 0.07
+branch/instruction: 0.22
+cpu-time: 11.42s (user: 11.22s, kernel: 0.20s)
+llc-miss rate: 82.12%
+branch-miss rate: 11.74%
 ```
 
 Few caveats:
