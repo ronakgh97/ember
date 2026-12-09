@@ -94,7 +94,7 @@ const THREAD: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
 const KERNEL_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 
 static SESSION_NAME: LazyLock<Vec<u16>> =
-    LazyLock::new(|| "PMC_Trace_Session\0".encode_utf16().collect());
+    LazyLock::new(|| "ember_session\0".encode_utf16().collect());
 
 static EVENT_PROPS: LazyLock<Vec<u64>> = LazyLock::new(|| {
     let session_name = &*SESSION_NAME;
@@ -128,7 +128,7 @@ static EVENT_PROPS: LazyLock<Vec<u64>> = LazyLock::new(|| {
 pub fn start() -> Result<CONTROLTRACE_HANDLE> {
     // remove a leftover session from a crashed run if any
     let session_name = &*SESSION_NAME;
-    let old = unsafe { &mut *(EVENT_PROPS.as_ptr() as *mut EVENT_TRACE_PROPERTIES) };
+    let old = unsafe { &mut *(EVENT_PROPS.as_ptr() as *mut EVENT_TRACE_PROPERTIES) }; // static to mut UB? idc
     unsafe {
         let _ = ControlTraceW(
             CONTROLTRACE_HANDLE::default(),
@@ -237,6 +237,20 @@ pub struct PMCState {
     total_readings: Vec<u64>,             // total readings to our process, per PMC
 }
 
+impl Default for PMCState {
+    fn default() -> Self {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .expect("failed to get number of CPUs");
+        Self {
+            target_pid: None,
+            target_tids: HashSet::with_capacity(n),
+            prev_reading: HashMap::with_capacity(n),
+            total_readings: vec![0u64; PMCS_LABEL.len()],
+        }
+    }
+}
+
 #[inline]
 pub fn finalize(
     state: PMCState,
@@ -250,22 +264,14 @@ pub fn finalize(
         return Err(anyhow!("no threads contributed to the target process"));
     }
 
+    // dbg!(state.target_tids.len());
+    // dbg!(state.prev_reading.len());
+
     Ok(pmcs
         .iter() // order of PMCs is preserved from the order in which they were requested
         .enumerate()
         .map(|(i, c)| (c.label.to_string(), state.total_readings[i]))
         .collect())
-}
-
-impl Default for PMCState {
-    fn default() -> Self {
-        Self {
-            target_pid: None,
-            target_tids: HashSet::with_capacity(PMCS_LABEL.len()),
-            prev_reading: HashMap::with_capacity(PMCS_LABEL.len()),
-            total_readings: vec![0u64; PMCS_LABEL.len()],
-        }
-    }
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/etw/process-v2-typegroup1

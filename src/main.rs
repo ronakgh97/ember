@@ -57,9 +57,8 @@ fn main() -> Result<()> {
     println!("instruction/cycle: {ipc:.2}");
     println!("branch/instruction: {bpi:.2}");
 
-    println!(
-        "cpu-time: {cpu_seconds:.2}s (user: {user_seconds:.2}s, kernel: {kernel_seconds:.2}s)"
-    );
+    println!("cpu-time: {cpu_seconds:.2}s (usr: {user_seconds:.2}s, knl: {kernel_seconds:.2}s)");
+
     println!("llc-miss rate: {llc_miss_rate:.2}%");
     println!("branch-miss rate: {branch_miss_rate:.2}%");
 
