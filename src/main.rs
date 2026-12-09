@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ember::{PMCState, SessionDropGuard, available_pmcs, resolve_pmcs};
+use ember::{SessionDropGuard, StatsCtx, available_pmcs, resolve_pmcs};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION};
 
@@ -9,17 +9,29 @@ fn main() -> Result<()> {
 
     let exe = args
         .next()
-        .ok_or_else(|| anyhow::anyhow!("missing target exe"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing target executable"))?;
+
+    // // 'stats' or 'sample'
+    // let mode = args
+    //     .next()
+    //     .ok_or_else(|| anyhow::anyhow!("missing mode: 'stats' or 'sample'"))?;
+    //
+    // match mode.to_str() {
+    //     Some("stats") => {}
+    //     Some("sample") => {}
+    //     _ => return Err(anyhow::anyhow!("invalid mode: must be 'stats' or 'sample'")),
+    // }
+
     let args = args.collect::<Vec<_>>();
 
     let pmcs = resolve_pmcs(&available_pmcs()?)?;
-    let state = Box::into_raw(Box::new(PMCState::default()));
+    let state = Box::into_raw(Box::new(StatsCtx::default()));
 
-    let session_h = ember::start()?;
+    let session_h = ember::start(ember::get_stats_flag())?;
     let _session_g = SessionDropGuard(session_h);
-    ember::configure(session_h, &pmcs)?;
+    ember::configure_pmc(session_h, &pmcs)?;
 
-    let consumer = ember::consume(state, ember::on_event)?;
+    let consumer = ember::consume(state.cast(), ember::on_stats_event)?;
 
     let mut target_process = std::process::Command::new(exe)
         .args(args)
