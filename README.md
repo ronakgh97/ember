@@ -3,21 +3,21 @@
 [Download](https://pub-58a0d60ceb7847b383828ba0e0be234b.r2.dev/ember.exe) | [Checksum](https://pub-58a0d60ceb7847b383828ba0e0be234b.r2.dev/ember.sha256)
 
 ```shell
-sudo ember target\x86_64-pc-windows-msvc\release\examples\bar.exe
-
-instruction/cycle: 1.93
-branch/instruction: 0.08
-cpu-time: 0.67s (user: 0.56s, kernel: 0.11s)
-llc-miss rate: 64.80%
-branch-miss rate: 0.08%
-
-sudo ember target\x86_64-pc-windows-msvc\release\examples\foo.exe
+sudo ember target\x86_64-pc-windows-msvc\release\examples\foo.exe                 
 
 instruction/cycle: 0.07
 branch/instruction: 0.22
-cpu-time: 11.42s (user: 11.22s, kernel: 0.20s)
-llc-miss rate: 82.12%
-branch-miss rate: 11.74%
+cpu-time: 12.06s (usr: 11.98s, knl: 0.08s)
+llc-miss rate: 86.68%
+branch-miss rate: 11.63%
+
+sudo ember target\x86_64-pc-windows-msvc\release\examples\bar.exe
+
+instruction/cycle: 1.85
+branch/instruction: 0.07
+cpu-time: 0.69s (usr: 0.61s, knl: 0.08s)
+llc-miss rate: 66.47%
+branch-miss rate: 0.06%
 ```
 
 Few caveats:

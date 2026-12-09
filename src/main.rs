@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let _session_g = SessionDropGuard(session_h);
     ember::configure(session_h, &pmcs)?;
 
-    let consumer = ember::consume(state)?;
+    let consumer = ember::consume(state, ember::on_event)?;
 
     let mut target_process = std::process::Command::new(exe)
         .args(args)

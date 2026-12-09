@@ -21,6 +21,8 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 pub struct PmcSource {
     id: u32,
     label: String,
+    min_interval: u32,
+    max_interval: u32,
 }
 const PMCS_LABEL: [&str; 6] = [
     "UnhaltedCoreCycles",
@@ -60,6 +62,8 @@ pub fn available_pmcs() -> Result<Vec<PmcSource>> {
             srcs.push(PmcSource {
                 id: e.Source,
                 label: PCWSTR(e.Description.as_ptr()).to_string()?,
+                min_interval: e.MinInterval,
+                max_interval: e.MaxInterval,
             });
             if e.NextEntryOffset == 0 {
                 break;
@@ -81,6 +85,8 @@ pub fn resolve_pmcs(src: &[PmcSource]) -> Result<Vec<PmcSource>> {
         pmcs.push(PmcSource {
             id: pmc.id,
             label: label.to_string(),
+            min_interval: pmc.min_interval,
+            max_interval: pmc.max_interval,
         });
     }
     Ok(pmcs)
@@ -91,11 +97,16 @@ const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 const THREAD: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
 
 #[allow(unused)]
+// https://learn.microsoft.com/en-us/windows/win32/etw/perfinfo
+const PERFINFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
+
+#[allow(unused)]
 const KERNEL_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 
 static SESSION_NAME: LazyLock<Vec<u16>> =
     LazyLock::new(|| "ember_session\0".encode_utf16().collect());
 
+// https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties
 static EVENT_PROPS: LazyLock<Vec<u64>> = LazyLock::new(|| {
     let session_name = &*SESSION_NAME;
     let event_trace_props_size = size_of::<EVENT_TRACE_PROPERTIES>();
@@ -145,13 +156,17 @@ pub fn start() -> Result<CONTROLTRACE_HANDLE> {
 
 #[inline]
 pub fn configure(handler: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
-    // attach the PMC counters to cswtich events only
+    // attach the PMC counters to cswtich events associated with thread only
+    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-classic_event_id
     let ev = [CLASSIC_EVENT_ID {
         EventGuid: THREAD,
         Type: 36,
         Reserved: [0; 7],
     }];
+    // put the PMC counter IDs into the session
+    // so that the kernel knows which counters to sample
     let ids: Vec<u32> = pmcs.iter().map(|c| c.id).collect();
+    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-tracesetinformation
     unsafe {
         TraceSetInformation(
             handler,
@@ -173,7 +188,10 @@ pub fn configure(handler: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()>
 }
 
 #[inline]
-pub fn consume(state: *mut PMCState) -> Result<JoinHandle<()>> {
+pub fn consume(
+    state: *mut PMCState,
+    event_callback: unsafe extern "system" fn(*mut EVENT_RECORD),
+) -> Result<JoinHandle<()>> {
     let state_addr = state as usize;
     let session_name = &*SESSION_NAME; // can't get mut ref to static
     let mut session_name = session_name.clone(); // move into thread
@@ -188,7 +206,7 @@ pub fn consume(state: *mut PMCState) -> Result<JoinHandle<()>> {
         };
         log.Anonymous1.ProcessTraceMode =
             PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        log.Anonymous2.EventRecordCallback = Some(on_event);
+        log.Anonymous2.EventRecordCallback = Some(event_callback);
 
         let handler = OpenTraceW(&mut log);
         if handler.Value == u64::MAX {
@@ -276,7 +294,8 @@ pub fn finalize(
 
 // https://learn.microsoft.com/en-us/windows/win32/etw/process-v2-typegroup1
 #[inline(always)]
-unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     unsafe {
         let r = &*rec;
         let state = &mut *(r.UserContext as *mut PMCState);
