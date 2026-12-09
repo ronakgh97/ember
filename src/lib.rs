@@ -1,6 +1,9 @@
 use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::Win32::Security::*;
 use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
     EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
@@ -14,6 +17,7 @@ use windows::Win32::System::Diagnostics::Etw::{
 };
 #[allow(unused)]
 use windows::Win32::System::Performance::*;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{GUID, PCWSTR, PWSTR};
 
 #[repr(C)]
@@ -114,11 +118,42 @@ const SESSION_NAME: [u16; 18] = const {
     utf16
 };
 
-pub fn get_stats_flag() -> EVENT_TRACE_FLAG {
+pub fn stats_flags() -> EVENT_TRACE_FLAG {
     EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_CSWITCH
 }
-pub fn get_sample_flag() -> EVENT_TRACE_FLAG {
+pub fn sample_flags() -> EVENT_TRACE_FLAG {
     EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_PROFILE
+}
+
+#[inline]
+pub fn enable_system_profile_privilege() -> Result<()> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| anyhow::anyhow!("OpenProcessToken failed: {e}"))?;
+
+        let name: Vec<u16> = "SeSystemProfilePrivilege\0".encode_utf16().collect();
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(PCWSTR::null(), PCWSTR::from_raw(name.as_ptr()), &mut luid)
+            .map_err(|e| anyhow::anyhow!("LookupPrivilegeValueW failed: {e}"))?;
+
+        let new_state = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        AdjustTokenPrivileges(token, false, Some(&new_state), 0, None, None)
+            .map_err(|e| anyhow::anyhow!("AdjustTokenPrivileges failed: {e}"))?;
+
+        CloseHandle(token)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -127,7 +162,7 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     let session_name = SESSION_NAME;
     let event_struct_size = size_of::<EVENT_TRACE_PROPERTIES>();
     let event_props_size = event_struct_size + session_name.len() * 2 + 2;
-    // log file name is empty, so minimum size is 2 bytes
+    // logfile name is empty, so minimum size is 2 bytes for null terminator
 
     // let mut buf = vec![0u8; properties_size];
     // let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES; // may not aligned properly
@@ -135,7 +170,6 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     let required_size = event_props_size.div_ceil(align_of::<EVENT_TRACE_PROPERTIES>());
     let mut buf = vec![0u64; required_size];
 
-    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties
     let props = unsafe { &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
     props.Wnode.BufferSize = event_props_size as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
@@ -179,7 +213,7 @@ pub fn start(flags: EVENT_TRACE_FLAG) -> Result<CONTROLTRACE_HANDLE> {
 }
 
 #[inline]
-pub fn configure_pmc(handler: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
+pub fn configure_pmc(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
     // attach the PMC counters to cswtich events associated with thread only
     // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-classic_event_id
     let ev = [CLASSIC_EVENT_ID {
@@ -193,14 +227,14 @@ pub fn configure_pmc(handler: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result
     // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-tracesetinformation
     unsafe {
         TraceSetInformation(
-            handler,
+            h,
             TracePmcCounterListInfo,
             ids.as_ptr().cast(),
             size_of_val(&ids) as u32,
         )
         .ok()?;
         TraceSetInformation(
-            handler,
+            h,
             TracePmcEventListInfo,
             ev.as_ptr().cast(),
             size_of_val(&ev) as u32,
@@ -212,7 +246,8 @@ pub fn configure_pmc(handler: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result
 }
 
 #[inline]
-pub fn configure_interval(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
+pub fn configure_interval(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource], per_ms: u32) -> Result<()> {
+    let _ = h;
     // get timer from available PMCs
     const TIMER_LABEL: &str = "Timer";
     let Some(timer) = pmcs.iter().find(|c| c.label == TIMER_LABEL) else {
@@ -221,11 +256,14 @@ pub fn configure_interval(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<
 
     let intvl = [TRACE_PROFILE_INTERVAL {
         Source: timer.id,
-        Interval: timer.min_interval, // sample as often as possible
+        // my Timer's default is 10000, units is 100ns, so 10000 * 100ns = 1ms
+        Interval: (per_ms * 10000).clamp(timer.min_interval, timer.max_interval),
     }];
+    // this is system-wide settings, so it does not need handle per session
+    // https://github.com/microsoft/perfview/blob/main/src/TraceEvent/TraceEventSession.cs
     unsafe {
         TraceSetInformation(
-            h,
+            CONTROLTRACE_HANDLE::default(),
             TraceSampledProfileIntervalInfo,
             intvl.as_ptr().cast(),
             size_of_val(&intvl) as u32,
@@ -242,7 +280,9 @@ pub fn consume(
 ) -> Result<JoinHandle<()>> {
     let ctx_addr = ctx as usize;
     let mut session_name = SESSION_NAME;
-    let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
+
+    let result = Arc::new(OnceLock::<Result<()>>::new());
+    let thread_result = Arc::clone(&result);
 
     // set up a blocking thread to receive events from the kernel
     let worker = std::thread::spawn(move || unsafe {
@@ -257,12 +297,14 @@ pub fn consume(
 
         let handler = OpenTraceW(&mut log);
         if handler.Value == u64::MAX {
-            tx.send(Err(anyhow!("failed to OpenTraceW")))
-                .expect("failed to send error from consumer thread");
+            thread_result
+                .set(Err(anyhow!("failed to open trace")))
+                .expect("failed to set error in consumer thread");
             return;
         }
-        tx.send(Ok(()))
-            .expect("failed to send success from consumer thread");
+        thread_result
+            .set(Ok(()))
+            .expect("failed to set success in consumer thread");
 
         // receive events until the session stops
         let _ = ProcessTrace(&[handler], None, None);
@@ -270,7 +312,9 @@ pub fn consume(
     });
 
     // wait for "start" or an error
-    rx.recv()??;
+    if let Err(err) = result.wait() {
+        return Err(anyhow!("{err}"));
+    }
     Ok(worker)
 }
 #[inline]
@@ -319,27 +363,25 @@ impl Default for StatsCtx {
     }
 }
 
-#[inline]
-pub fn finalize(
-    ctx: StatsCtx,
-    pmcs: Vec<PmcSource>,
-    target_pid: u32,
-) -> Result<Vec<(String, u64)>> {
-    if ctx.target_pid.is_none() || ctx.target_pid != Some(target_pid) {
-        return Err(anyhow!("target process did not start or was not detected"));
-    }
-    if ctx.target_tids.is_empty() {
-        return Err(anyhow!("no threads contributed to the target process"));
-    }
+impl StatsCtx {
+    #[inline]
+    pub fn finalize(self, target_pid: u32) -> Result<Vec<(String, u64)>> {
+        if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
+            return Err(anyhow!("target process did not start or was not detected"));
+        }
+        if self.target_tids.is_empty() {
+            return Err(anyhow!("no threads contributed to the target process"));
+        }
 
-    // dbg!(state.target_tids.len());
-    // dbg!(state.prev_reading.len());
+        // dbg!(state.target_tids.len());
+        // dbg!(state.prev_reading.len());
 
-    Ok(pmcs
-        .iter() // order of PMCs is preserved from the order in which they were requested
-        .enumerate()
-        .map(|(i, c)| (c.label.to_string(), ctx.total_readings[i]))
-        .collect())
+        Ok(PMCS_LABEL
+            .iter() // order of PMCs is preserved from the order in which they were requested
+            .enumerate()
+            .map(|(i, c)| (c.to_string(), self.total_readings[i]))
+            .collect())
+    }
 }
 
 #[inline(always)]
@@ -353,11 +395,10 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
         let class = r.EventHeader.ProviderId; // PROCESS or THREAD
         let opcode = r.EventHeader.EventDescriptor.Opcode; // what operation is happening (start, end, etc.)
         let data = r.UserData as *const u8;
-        // TODO: offsets parsing is x64 only
+        // NOTE: offsets parsing is x64 only
         let read_u32 = |offset: usize| (data.add(offset) as *const u32).read_unaligned();
 
         if class == PROCESS && opcode == 1 {
-            // TODO: this is bit hacky
             // process start: is it the exe WE launched?
             let (pid, parent_pid) = (read_u32(8), read_u32(12));
             // if the parent process is us,
@@ -373,51 +414,138 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
             if ctx.target_pid == Some(pid) {
                 ctx.target_tids.insert(tid);
             } else {
-                ctx.target_tids.remove(&tid); // ID got recycled by another process
+                ctx.target_tids.remove(&tid); // TID got recycled by another process
             }
-            // opcode=32 means cswitch
+            // on_cswitch_event, where class=THREAD and opcode=36,
+            // Attribute the CPU's counters to the outgoing thread
+            // Add the per-CPU delta only when that TID is confirmed to belong to the target
+
+            // every cswitch event advances the per-CPU snapshot, even for unrelated threads,
+            // https://learn.microsoft.com/en-us/windows/win32/etw/thread-v2
         } else if class == THREAD && opcode == 36 {
             let outgoing_tid = read_u32(4); // new thread is at 0, old thread at 4
-            on_context_switch(r, ctx, outgoing_tid);
+            // https://learn.microsoft.com/en-us/Windows/Win32/etw/cswitch
+
+            let n = ctx.total_readings.len();
+            let cpu = r.BufferContext.Anonymous.ProcessorIndex;
+
+            for i in 0..r.ExtendedDataCount as usize {
+                let item = &*r.ExtendedData.add(i);
+                if item.ExtType as u32 != EVENT_HEADER_EXT_TYPE_PMC_COUNTERS {
+                    continue; // not a PMC event, ignore
+                }
+                if (item.DataSize as usize) < n * size_of::<u64>() {
+                    continue; // not enough data for all PMCs, ignore this event
+                }
+
+                let p = item.DataPtr as *const u64;
+                let now = |k: usize| p.add(k).read_unaligned(); // counter k, right now
+
+                match ctx.prev_reading.get_mut(&cpu) {
+                    // we have a previous reading for this CPU, so we can compute the delta
+                    Some(prev) => {
+                        if ctx.target_tids.contains(&outgoing_tid) {
+                            for k in 0..n {
+                                ctx.total_readings[k] += now(k).wrapping_sub(prev[k]);
+                            }
+                        }
+                        for (k, v) in prev.iter_mut().enumerate().take(n) {
+                            *v = now(k);
+                        } // every switch refreshes the snapshot
+                    }
+                    // first switch we see on this CPU, so there's nothing to subtract from yet
+                    // expect a little miss of events at the very beginning of the process, but that's ok
+                    None => {
+                        ctx.prev_reading.insert(cpu, (0..n).map(now).collect());
+                    }
+                }
+            }
         }
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct SampleCtx {
+    target_pid: Option<u32>,
+    target_tids: HashSet<u32>,
+    hits: u64,                          // all hits to our process
+    malformed: u64,                     // number of malformed events received
+    total_hits: u64,                    // all hits to all processes
+    instr_addr_hits: HashMap<u64, u64>, // instruction address -> hits map
+}
+
+impl Default for SampleCtx {
+    fn default() -> Self {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .expect("failed to get number of CPUs");
+
+        Self {
+            target_pid: None,
+            target_tids: HashSet::with_capacity(n),
+            hits: 0,
+            malformed: 0,
+            total_hits: 0,
+            instr_addr_hits: HashMap::with_capacity(1024),
+        }
+    }
+}
+
+impl SampleCtx {
+    #[inline]
+    pub fn finalize(self, target_pid: u32) -> Result<(u64, u64, u64, HashMap<u64, u64>)> {
+        if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
+            return Err(anyhow!("target process did not start or was not detected"));
+        }
+        if self.target_tids.is_empty() {
+            return Err(anyhow!("no threads contributed to the target process"));
+        }
+
+        Ok((
+            self.hits,
+            self.malformed,
+            self.total_hits,
+            self.instr_addr_hits,
+        ))
+    }
+}
+
 #[inline(always)]
-// https://learn.microsoft.com/en-us/Windows/Win32/etw/cswitch
-unsafe fn on_context_switch(r: &EVENT_RECORD, ctx: &mut StatsCtx, outgoing_tid: u32) {
+#[allow(clippy::missing_safety_doc)]
+// https://learn.microsoft.com/en-us/windows/win32/etw/sampledprofile
+pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
     unsafe {
-        let n = ctx.total_readings.len();
-        let cpu = r.BufferContext.Anonymous.ProcessorIndex;
+        let r = &*rec;
+        let ctx = &mut *(r.UserContext as *mut SampleCtx);
+        let class = r.EventHeader.ProviderId;
+        let opcode = r.EventHeader.EventDescriptor.Opcode;
+        let data = r.UserData as *const u8;
+        let u32_at = |o: usize| (data.add(o) as *const u32).read_unaligned();
+        let u64_at = |o: usize| (data.add(o) as *const u64).read_unaligned();
 
-        for i in 0..r.ExtendedDataCount as usize {
-            let item = &*r.ExtendedData.add(i);
-            if item.ExtType as u32 != EVENT_HEADER_EXT_TYPE_PMC_COUNTERS {
-                continue; // not a PMC event, ignore
+        if class == PROCESS && opcode == 1 {
+            let (pid, parent_pid) = (u32_at(8), u32_at(12));
+            if parent_pid == std::process::id() {
+                ctx.target_pid = Some(pid);
             }
-            if (item.DataSize as usize) < n * 8 {
-                continue; // not enough data for all PMCs, ignore this event
+        } else if class == THREAD && opcode == 1 {
+            let (pid, tid) = (u32_at(0), u32_at(4));
+            if ctx.target_pid == Some(pid) {
+                ctx.target_tids.insert(tid);
+            } else {
+                ctx.target_tids.remove(&tid);
             }
-
-            let p = item.DataPtr as *const u64;
-            let now = |k: usize| p.add(k).read_unaligned(); // counter k, right now
-
-            match ctx.prev_reading.get_mut(&cpu) {
-                // we have a previous reading for this CPU, so we can compute the delta
-                Some(prev) => {
-                    if ctx.target_tids.contains(&outgoing_tid) {
-                        for k in 0..n {
-                            ctx.total_readings[k] += now(k).wrapping_sub(prev[k]);
-                        }
-                    }
-                    for (k, v) in prev.iter_mut().enumerate().take(n) {
-                        *v = now(k);
-                    } // every switch refreshes the snapshot
-                }
-                // first switch we see on this CPU, so there's nothing to subtract from yet
-                None => {
-                    ctx.prev_reading.insert(cpu, (0..n).map(now).collect());
-                }
+        } else if class == PERF_INFO && opcode == 46 {
+            // sampleprofile payload: instruction pointer at 0, thread id at 8 (x64)
+            if (r.UserDataLength as usize) < 12 {
+                ctx.malformed += 1;
+                return;
+            }
+            let (ip, tid) = (u64_at(0), u32_at(8));
+            ctx.total_hits += 1;
+            if ctx.target_tids.contains(&tid) {
+                ctx.hits += 1;
+                *ctx.instr_addr_hits.entry(ip).or_default() += 1;
             }
         }
     }
