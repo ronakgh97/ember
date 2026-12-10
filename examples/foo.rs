@@ -27,6 +27,11 @@ fn main() {
         values[i] = rng;
     }
 
+    let result = process(&next, &values);
+    println!("{result}");
+}
+
+fn process(next: &[usize], values: &[u64]) -> u64 {
     let mut cursor = 0usize;
     let mut accumulator = 0u64;
 
@@ -55,5 +60,5 @@ fn main() {
         }
     }
 
-    println!("{accumulator}");
+    black_box(accumulator)
 }
