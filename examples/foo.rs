@@ -31,6 +31,7 @@ fn main() {
     println!("{result}");
 }
 
+#[inline(never)]
 fn process(next: &[usize], values: &[u64]) -> u64 {
     let mut cursor = 0usize;
     let mut accumulator = 0u64;

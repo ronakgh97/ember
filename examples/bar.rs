@@ -12,6 +12,7 @@ fn main() {
     println!("{result}");
 }
 
+#[inline(never)]
 fn process(values: &[u64], iterations: usize) -> u64 {
     let mut accumulator = 0u64;
 

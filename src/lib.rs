@@ -5,23 +5,22 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::Security::*;
-#[allow(unused)]
 use windows::Win32::System::Diagnostics::Debug::{
-    IMAGEHLP_LINEW64, SYMBOL_INFO, SYMOPT_DEFERRED_LOADS, SYMOPT_LOAD_LINES, SYMOPT_UNDNAME,
-    SymCleanup, SymFromAddr, SymGetLineFromAddrW64, SymInitializeW, SymLoadModuleExW,
-    SymSetOptions,
+    IMAGEHLP_LINEW64, SYM_LOAD_FLAGS, SYMBOL_INFO, SYMOPT_DEFERRED_LOADS, SYMOPT_LOAD_LINES,
+    SYMOPT_UNDNAME, SymCleanup, SymFromAddr, SymGetLineFromAddrW64, SymInitializeW,
+    SymLoadModuleEx, SymSetOptions,
 };
-use windows::Win32::System::Diagnostics::Debug::{SYM_LOAD_FLAGS, SymLoadModuleEx};
 use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
     EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
     EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO,
-    ProcessTrace, StartTraceW, TRACE_PROFILE_INTERVAL, TracePmcCounterListInfo,
-    TracePmcEventListInfo, TraceProfileSourceListInfo, TraceQueryInformation,
-    TraceSampledProfileIntervalInfo, TraceSetInformation, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_SYSTEMCALL, EVENT_TRACE_FLAG_THREAD,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO, ProcessTrace, StartTraceW,
+    TRACE_PROFILE_INTERVAL, TracePmcCounterListInfo, TracePmcEventListInfo,
+    TraceProfileSourceListInfo, TraceQueryInformation, TraceSampledProfileIntervalInfo,
+    TraceSetInformation, WNODE_FLAG_TRACED_GUID,
 };
 #[allow(unused)]
 use windows::Win32::System::Performance::*;
@@ -127,7 +126,10 @@ const SESSION_NAME: [u16; 18] = const {
 };
 
 pub fn stats_flags() -> EVENT_TRACE_FLAG {
-    EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_CSWITCH
+    EVENT_TRACE_FLAG_PROCESS
+        | EVENT_TRACE_FLAG_THREAD
+        | EVENT_TRACE_FLAG_CSWITCH
+        | EVENT_TRACE_FLAG_SYSTEMCALL
 }
 pub fn sample_flags() -> EVENT_TRACE_FLAG {
     EVENT_TRACE_FLAG_PROCESS
@@ -359,6 +361,7 @@ pub struct StatsCtx {
     target_tids: HashSet<u32>, // tids of threads belonging/contributing to the process launched
     prev_reading: HashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
     total_readings: Vec<u64>,             // total readings to our process, per PMC
+    syscall_count: u64,
 }
 
 impl Default for StatsCtx {
@@ -371,6 +374,7 @@ impl Default for StatsCtx {
             target_tids: HashSet::with_capacity(n),
             prev_reading: HashMap::with_capacity(n),
             total_readings: vec![0u64; PMCS_LABEL.len()],
+            syscall_count: 0,
         }
     }
 }
@@ -391,6 +395,10 @@ impl StatsCtx {
             .iter() // order of PMCs is preserved from the order in which they were requested
             .enumerate()
             .map(|(i, c)| (c.to_string(), self.total_readings[i]))
+            .chain(std::iter::once((
+                "Syscalls".to_string(),
+                self.syscall_count,
+            )))
             .collect())
     }
 }
@@ -472,6 +480,15 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
                 }
             }
         }
+        // https://learn.microsoft.com/en-us/windows/win32/etw/syscallenter
+        // https://learn.microsoft.com/en-us/windows/win32/etw/syscallexit
+        // SysCallEnter (51) / SysCallExit (52) from the PerfInfo kernel provider,
+        else if class == PERF_INFO && (opcode == 51 || opcode == 52) {
+            let tid = r.EventHeader.ThreadId;
+            if ctx.target_tids.contains(&tid) {
+                ctx.syscall_count += 1;
+            }
+        }
     }
 }
 
@@ -508,123 +525,75 @@ impl Default for SampleCtx {
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct Image {
-    pub pid: u32,
-    pub base: u64,
-    pub size: u64,
+    pid: u32,
+    base: u64,
+    size: u64,
     name: String,
 }
-
 impl Image {
     #[inline(always)]
-    pub fn name(&self) -> &str {
+    pub fn short_name(&self) -> &str {
         match self.name.rsplit('\\').next() {
             Some(name) => name,
             None => self.name.as_str(),
         }
     }
-}
-
-#[inline(always)]
-fn utf16_at(data: *const u8, offset: usize, len: usize) -> String {
-    unsafe {
-        let n = len.saturating_sub(offset) / 2;
-        let p = data.add(offset) as *const u16;
-        let mut v = Vec::with_capacity(n);
-        for i in 0..n {
-            let c = p.add(i).read_unaligned();
-            if c == 0 {
-                // null terminator, stop reading
-                break;
-            }
-            v.push(c);
-        }
-        String::from_utf16_lossy(&v)
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone)]
-pub struct Symbolizer {
-    h: HANDLE,
-    image: Image,
-}
-
-impl Symbolizer {
-    pub fn new(target_exe: &str, target_image: &Image) -> Result<Self> {
-        unsafe {
-            SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-            let h = HANDLE(1 as *mut core::ffi::c_void);
-            SymInitializeW(h, PCWSTR::null(), false)?;
-
-            let target_str = CString::new(target_exe)?;
-            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symloadmoduleex
-            let r = SymLoadModuleEx(
-                h, // should be unique non-zero, not some process handle
-                Some(HANDLE::default()),
-                PCSTR(target_str.as_ptr().cast()),
-                PCSTR::null(),
-                target_image.base,
-                target_image.size as u32,
-                None,
-                Some(SYM_LOAD_FLAGS::default()),
-            );
-            if r == 0 {
-                return Err(anyhow!("failed to SymLoadModuleEx"));
-            }
-
-            Ok(Self {
-                h,
-                image: target_image.clone(),
-            })
-        }
-    }
-
     #[inline(always)]
-    pub fn lookup(&self, addr: u64) -> Result<(Option<String>, Option<(String, u32)>)> {
-        let (mut func, mut line_info) = (None, None);
-        const MAX_SYM_NAME: usize = 1024;
-        let mut buf = vec![
-            0u64;
-            (size_of::<SYMBOL_INFO>() + MAX_SYM_NAME)
-                .div_ceil(align_of::<SYMBOL_INFO>())
-        ];
-        unsafe {
-            let syms = buf.as_mut_ptr() as *mut SYMBOL_INFO;
-            (*syms).SizeOfStruct = size_of::<SYMBOL_INFO>() as u32;
-            (*syms).MaxNameLen = MAX_SYM_NAME as u32;
-            // (*syms).Address = addr;
-
-            let mut displ = 0u64;
-            if SymFromAddr(self.h, addr, Some(&mut displ), syms).is_ok() {
-                func = Some(
-                    std::ffi::CStr::from_ptr((*syms).Name.as_ptr().cast())
-                        .to_string_lossy()
-                        .to_string(),
-                );
-            }
-
-            let mut line = IMAGEHLP_LINEW64::default();
-            line.SizeOfStruct = size_of::<IMAGEHLP_LINEW64>() as u32;
-
-            let mut displ_line = 0u32;
-            if SymGetLineFromAddrW64(self.h, addr, &mut displ_line, &mut line).is_ok() {
-                line_info = Some((line.FileName.to_string()?, line.LineNumber));
-            }
-        }
-
-        Ok((func, line_info))
+    pub fn base_addr(&self) -> u64 {
+        self.base
     }
-}
-
-impl Drop for Symbolizer {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SymCleanup(self.h);
-        }
+    #[inline(always)]
+    pub fn size_bytes(&self) -> u64 {
+        self.size
     }
 }
 
 impl SampleCtx {
+    pub fn resolve(
+        &self,
+        target_pid: u32,
+    ) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
+        // filter non-target images
+        let target_images: Vec<&Image> = self
+            .images
+            .iter()
+            .filter(|img| img.pid == target_pid)
+            .collect();
+
+        let mut by_site: HashMap<(String, u64), u64> = HashMap::with_capacity(1024);
+        let mut by_module: HashMap<String, u64> = HashMap::with_capacity(1024);
+
+        let module_of = |ip: u64| -> Option<&Image> {
+            target_images
+                .iter()
+                .copied()
+                .find(|img| ip >= img.base && ip < img.base + img.size)
+        };
+
+        // find the module and offset for each instruction address,
+        // and aggregate hits by module and by site
+        for (&ip, &hits) in self.addr_hits_map.iter() {
+            let (module, offset) = match module_of(ip) {
+                Some(i) => (i.short_name(), ip - i.base), // find the starting address offset
+                // 0xFFFF_8000_0000_0000 is the kernel base address on x64,
+                // so anything above that is a kernel address
+                None if ip >= 0xFFFF_8000_0000_0000 => ("[kernel]", ip),
+                None => ("[unknown]", ip),
+            };
+
+            *by_module.entry(module.to_string()).or_default() += hits;
+            *by_site.entry((module.to_string(), offset)).or_default() += hits;
+        }
+
+        let mut sites: Vec<(String, u64, u64)> =
+            by_site.into_iter().map(|((m, o), h)| (m, o, h)).collect();
+        sites.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+
+        let mut modules: Vec<(String, u64)> = by_module.into_iter().collect();
+        modules.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        Ok((sites, modules))
+    }
+
     pub fn finalize(
         self,
         target_pid: u32,
@@ -652,48 +621,81 @@ impl SampleCtx {
             target_images,
         ))
     }
+}
 
-    pub fn resolve_sites_modules(
-        &self,
-        target_pid: u32,
-    ) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
-        // filter non-target images
-        let target_images: Vec<&Image> = self
-            .images
-            .iter()
-            .filter(|img| img.pid == target_pid)
-            .collect();
+pub struct Symbolizer(HANDLE);
+impl Symbolizer {
+    pub fn new(target_exe: &str, target_image: &Image) -> Result<Self> {
+        unsafe {
+            let target_str = CString::new(target_exe)?;
 
-        let mut by_site: HashMap<(String, u64), u64> = HashMap::with_capacity(1024);
-        let mut by_module: HashMap<String, u64> = HashMap::with_capacity(1024);
+            SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+            // should be unique non-zero, not some process handle
+            let h = HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>());
+            SymInitializeW(h, PCWSTR::null(), false)?; // false=allowed exited process
 
-        let module_of = |ip: u64| -> Option<&Image> {
-            target_images
-                .iter()
-                .copied()
-                .find(|img| ip >= img.base && ip < img.base + img.size)
-        };
+            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symloadmoduleex
+            // load address module
+            let r = SymLoadModuleEx(
+                h,                                 // handle process
+                Some(HANDLE::default()),           // handle module file
+                PCSTR(target_str.as_ptr().cast()), // module file name
+                PCSTR::null(),                     // module name, dbghelp sets it
+                target_image.base,                 // loaded address of module
+                target_image.size as u32,
+                Some(std::ptr::null_mut()),      // MODLOAD_DATA, optional
+                Some(SYM_LOAD_FLAGS::default()), // flags, optional
+            );
+            if r == 0 {
+                let _ = SymCleanup(h);
+                return Err(anyhow!("failed to SymLoadModuleEx"));
+            }
 
-        for (&ip, &hits) in self.addr_hits_map.iter() {
-            let (module, offset) = match module_of(ip) {
-                Some(i) => (i.name(), ip - i.base), // find the starting address offset
-                // 0xFFFF_8000_0000_0000 is the kernel base address on x64,
-                // so anything above that is a kernel address
-                None if ip >= 0xFFFF_8000_0000_0000 => ("[kernel]", ip),
-                None => ("[unknown]", ip),
-            };
+            Ok(Self(h))
+        }
+    }
 
-            *by_module.entry(module.to_string()).or_default() += hits;
-            *by_site.entry((module.to_string(), offset)).or_default() += hits;
+    #[inline(always)]
+    pub fn lookup(&self, addr: u64) -> Result<(Option<String>, Option<(String, u32)>)> {
+        let (mut func, mut line_info) = (None, None);
+        const MAX_SYM_NAME: usize = 4096;
+        let mut buf = vec![
+            0u64;
+            (size_of::<SYMBOL_INFO>() + MAX_SYM_NAME)
+                .div_ceil(align_of::<SYMBOL_INFO>()) // must be aligned to 8 bytes, for SYMBOL_INFO struct
+        ];
+        unsafe {
+            let syms = buf.as_mut_ptr() as *mut SYMBOL_INFO;
+            (*syms).SizeOfStruct = size_of::<SYMBOL_INFO>() as u32;
+            (*syms).MaxNameLen = MAX_SYM_NAME as u32;
+            // (*syms).Address = addr;
+
+            let mut displ = 0u64;
+            if SymFromAddr(self.0, addr, Some(&mut displ), syms).is_ok() {
+                func = Some(
+                    std::ffi::CStr::from_ptr((*syms).Name.as_ptr().cast())
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+
+            let mut line = IMAGEHLP_LINEW64::default();
+            line.SizeOfStruct = size_of::<IMAGEHLP_LINEW64>() as u32;
+
+            let mut displ_line = 0u32;
+            if SymGetLineFromAddrW64(self.0, addr, &mut displ_line, &mut line).is_ok() {
+                line_info = Some((line.FileName.to_string()?, line.LineNumber));
+            }
         }
 
-        let mut sites: Vec<(String, u64, u64)> =
-            by_site.into_iter().map(|((m, o), h)| (m, o, h)).collect();
-        sites.sort_unstable_by(|a, b| b.2.cmp(&a.2));
-
-        let mut modules: Vec<(String, u64)> = by_module.into_iter().collect();
-        modules.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        Ok((sites, modules))
+        Ok((func, line_info))
+    }
+}
+impl Drop for Symbolizer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SymCleanup(self.0);
+        }
     }
 }
 
@@ -709,6 +711,20 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
         let data = r.UserData as *const u8;
         let u32_at = |o: usize| (data.add(o) as *const u32).read_unaligned();
         let u64_at = |o: usize| (data.add(o) as *const u64).read_unaligned();
+        let utf16_at = |data: *const u8, offset: usize, len: usize| -> String {
+            let n = len.saturating_sub(offset) / 2;
+            let p = data.add(offset) as *const u16;
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                let c = p.add(i).read_unaligned();
+                // null terminator, stop reading
+                if c == 0 {
+                    break;
+                }
+                v.push(c);
+            }
+            String::from_utf16_lossy(&v)
+        };
 
         if class == PROCESS && opcode == 1 {
             let (pid, parent_pid) = (u32_at(8), u32_at(12));
@@ -742,7 +758,8 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
                 ctx.bad_hits += 1;
                 return;
             }
-            // let pid = u32_at(16); include only images that belong to target?
+            // recording only target image would cause a race condition where the image load event
+            // is received before the thread start event, so we record all images and filter later
             ctx.images.push(Image {
                 base: u64_at(0),
                 size: u64_at(8),

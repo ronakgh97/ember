@@ -8,6 +8,9 @@ description = "Minimal windows profiler using ETW system"
 name = "ember"
 path = "src/main.rs"
 
+[profile.release]
+debug = true
+
 [dependencies]
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
