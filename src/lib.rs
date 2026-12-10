@@ -1,9 +1,15 @@
 use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::Security::*;
+use windows::Win32::System::Diagnostics::Debug::{
+    IMAGEHLP_LINEW64, SYMBOL_INFO, SYMOPT_DEFERRED_LOADS, SYMOPT_LOAD_LINES, SYMOPT_UNDNAME,
+    SymCleanup, SymFromAddr, SymGetLineFromAddrW64, SymInitializeW, SymLoadModuleExW,
+    SymSetOptions,
+};
 use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
     EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
@@ -506,10 +512,10 @@ struct Image {
 
 impl Image {
     #[inline(always)]
-    fn name(&self) -> String {
+    fn name(&self) -> &str {
         match self.name.rsplit('\\').next() {
-            Some(name) => name.to_string(),
-            None => self.name.to_string(),
+            Some(name) => name,
+            None => self.name.as_str(),
         }
     }
 }
@@ -549,7 +555,40 @@ impl SampleCtx {
         ))
     }
 
-    fn resolve_modules_symbols(&self) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
+    pub fn resolve_modules_sites(
+        &self,
+        target_pid: u32,
+    ) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
+        // filter non-target images
+        let target_images: Vec<&Image> = self
+            .images
+            .iter()
+            .filter(|img| img.pid == target_pid)
+            .collect();
+
+        let mut by_site: HashMap<(String, u64), u64> = HashMap::with_capacity(1024);
+        let mut by_module: HashMap<String, u64> = HashMap::with_capacity(1024);
+
+        let module_of = |ip: u64| -> Option<&Image> {
+            target_images
+                .iter()
+                .copied()
+                .find(|img| ip >= img.base && ip < img.base + img.size)
+        };
+
+        for (&ip, &hits) in self.instr_addr_hits.iter() {
+            let (module, offset) = match module_of(ip) {
+                Some(i) => (i.name(), ip - i.base), // find the starting address offset
+                // 0xFFFF_8000_0000_0000 is the kernel base address on x64,
+                // so anything above that is a kernel address
+                None if ip >= 0xFFFF_8000_0000_0000 => ("[kernel]", ip),
+                None => ("[unknown]", ip),
+            };
+
+            *by_module.entry(module.to_string()).or_default() += hits;
+            *by_site.entry((module.to_string(), offset)).or_default() += hits;
+        }
+
         todo!()
     }
 }
@@ -599,6 +638,7 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
                 ctx.bad_hits += 1;
                 return;
             }
+            // let pid = u32_at(16); include only images that belong to target?
             ctx.images.push(Image {
                 base: u64_at(0),
                 size: u64_at(8),
