@@ -7,9 +7,9 @@ use windows::Win32::Security::*;
 use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
     EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
-    EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_PROFILE,
-    EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
+    EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS,
+    EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO,
     ProcessTrace, StartTraceW, TRACE_PROFILE_INTERVAL, TracePmcCounterListInfo,
     TracePmcEventListInfo, TraceProfileSourceListInfo, TraceQueryInformation,
@@ -96,11 +96,11 @@ pub fn resolve_pmcs(src: &[PmcSource]) -> Result<Vec<PmcSource>> {
     Ok(pmcs)
 }
 
-// event tracing identifiers for process and thread events
+// event tracing identifiers for process, thread and image events
 const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 const THREAD: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
+const IMAGE: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
 
-#[allow(unused)]
 // https://learn.microsoft.com/en-us/windows/win32/etw/perfinfo
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 
@@ -108,7 +108,7 @@ const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 const KERNEL_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 
 const SESSION_NAME: [u16; 18] = const {
-    let bytes = b"ember_session_123\0";
+    let bytes = b"EMBER_SESSION_123\0";
     let mut utf16 = [0u16; 18];
     let mut i = 0;
     while i < 18 {
@@ -122,7 +122,10 @@ pub fn stats_flags() -> EVENT_TRACE_FLAG {
     EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_CSWITCH
 }
 pub fn sample_flags() -> EVENT_TRACE_FLAG {
-    EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_PROFILE
+    EVENT_TRACE_FLAG_PROCESS
+        | EVENT_TRACE_FLAG_THREAD
+        | EVENT_TRACE_FLAG_PROFILE
+        | EVENT_TRACE_FLAG_IMAGE_LOAD
 }
 
 #[inline]
@@ -174,7 +177,7 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     props.Wnode.BufferSize = event_props_size as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1; // QPC clock resolution
-    props.BufferSize = 1536;
+    props.BufferSize = 512; // in KB
     props.MinimumBuffers = 96;
     props.MaximumBuffers = 256;
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
@@ -364,7 +367,6 @@ impl Default for StatsCtx {
 }
 
 impl StatsCtx {
-    #[inline]
     pub fn finalize(self, target_pid: u32) -> Result<Vec<(String, u64)>> {
         if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
             return Err(anyhow!("target process did not start or was not detected"));
@@ -469,8 +471,9 @@ pub struct SampleCtx {
     target_pid: Option<u32>,
     target_tids: HashSet<u32>,
     hits: u64,                          // all hits to our process
-    malformed: u64,                     // number of malformed events received
+    bad_hits: u64,                      // number of malformed events received
     total_hits: u64,                    // all hits to all processes
+    images: Vec<Image>,                 // loaded images in the system
     instr_addr_hits: HashMap<u64, u64>, // instruction address -> hits map
 }
 
@@ -484,15 +487,52 @@ impl Default for SampleCtx {
             target_pid: None,
             target_tids: HashSet::with_capacity(n),
             hits: 0,
-            malformed: 0,
+            bad_hits: 0,
             total_hits: 0,
+            images: Vec::with_capacity(1024),
             instr_addr_hits: HashMap::with_capacity(1024),
         }
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone)]
+struct Image {
+    pid: u32,
+    base: u64,
+    size: u64,
+    name: String,
+}
+
+impl Image {
+    #[inline(always)]
+    fn name(&self) -> String {
+        match self.name.rsplit('\\').next() {
+            Some(name) => name.to_string(),
+            None => self.name.to_string(),
+        }
+    }
+}
+
+#[inline(always)]
+fn utf16_at(data: *const u8, offset: usize, len: usize) -> String {
+    unsafe {
+        let n = len.saturating_sub(offset) / 2;
+        let p = data.add(offset) as *const u16;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let c = p.add(i).read_unaligned();
+            if c == 0 {
+                // null terminator, stop reading
+                break;
+            }
+            v.push(c);
+        }
+        String::from_utf16_lossy(&v)
+    }
+}
+
 impl SampleCtx {
-    #[inline]
     pub fn finalize(self, target_pid: u32) -> Result<(u64, u64, u64, HashMap<u64, u64>)> {
         if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
             return Err(anyhow!("target process did not start or was not detected"));
@@ -503,10 +543,14 @@ impl SampleCtx {
 
         Ok((
             self.hits,
-            self.malformed,
+            self.bad_hits,
             self.total_hits,
             self.instr_addr_hits,
         ))
+    }
+
+    fn resolve_modules_symbols(&self) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
+        todo!()
     }
 }
 
@@ -538,7 +582,7 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
         } else if class == PERF_INFO && opcode == 46 {
             // sampleprofile payload: instruction pointer at 0, thread id at 8 (x64)
             if (r.UserDataLength as usize) < 12 {
-                ctx.malformed += 1;
+                ctx.bad_hits += 1;
                 return;
             }
             let (ip, tid) = (u64_at(0), u32_at(8));
@@ -547,6 +591,20 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
                 ctx.hits += 1;
                 *ctx.instr_addr_hits.entry(ip).or_default() += 1;
             }
+            // https://learn.microsoft.com/en-us/windows/win32/etw/image-load
+        } else if class == IMAGE && opcode == 10 {
+            // image load: base@0, size@8, pid@16, utf-16 file name @56 (x64)
+            let len = r.UserDataLength as usize;
+            if len < 58 {
+                ctx.bad_hits += 1;
+                return;
+            }
+            ctx.images.push(Image {
+                base: u64_at(0),
+                size: u64_at(8),
+                pid: u32_at(16),
+                name: utf16_at(data, 56, len),
+            });
         }
     }
 }
