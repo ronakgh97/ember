@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
@@ -356,12 +356,12 @@ impl Drop for SessionDropGuard {
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct StatsCtx {
-    target_pid: Option<u32>,              // pid of the process launched
-    target_tids: HashSet<u32>, // tids of threads belonging/contributing to the process launched
-    prev_reading: HashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
-    total_readings: Vec<u64>,             // total readings to our process, per PMC
+    target_pid: Option<u32>,                // pid of the process launched
+    target_tids: FxHashSet<u32>, // tids of threads belonging/contributing to the process launched
+    prev_reading: FxHashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
+    total_readings: Vec<u64>,               // total readings to our process, per PMC
     syscall_count: u64,
-    current_tid_by_cpu: HashMap<u16, u32>,
+    current_tid_by_cpu: FxHashMap<u16, u32>,
 }
 
 impl Default for StatsCtx {
@@ -371,11 +371,11 @@ impl Default for StatsCtx {
             .expect("failed to get number of CPUs");
         Self {
             target_pid: None,
-            target_tids: HashSet::with_capacity(n),
-            prev_reading: HashMap::with_capacity(n),
+            target_tids: FxHashSet::with_capacity_and_hasher(n, Default::default()),
+            prev_reading: FxHashMap::with_capacity_and_hasher(n, Default::default()),
             total_readings: vec![0u64; PMCS_LABEL.len()],
             syscall_count: 0,
-            current_tid_by_cpu: HashMap::with_capacity(n),
+            current_tid_by_cpu: FxHashMap::with_capacity_and_hasher(n, Default::default()),
         }
     }
 }
@@ -506,12 +506,12 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
 #[derive(Debug, Clone)]
 pub struct SampleCtx {
     target_pid: Option<u32>,
-    target_tids: HashSet<u32>,
-    hits: u64,                        // all hits to our process
-    bad_hits: u64,                    // number of malformed events received
-    total_hits: u64,                  // all hits to all processes
-    addr_hits_map: HashMap<u64, u64>, // instruction address -> hits map
-    images: Vec<Image>,               // loaded images in the system
+    target_tids: FxHashSet<u32>,
+    hits: u64,                          // all hits to our process
+    bad_hits: u64,                      // number of malformed events received
+    total_hits: u64,                    // all hits to all processes
+    addr_hits_map: FxHashMap<u64, u64>, // instruction address -> hits map
+    images: Vec<Image>,                 // loaded images in the system
 }
 
 impl Default for SampleCtx {
@@ -522,11 +522,11 @@ impl Default for SampleCtx {
 
         Self {
             target_pid: None,
-            target_tids: HashSet::with_capacity(n),
+            target_tids: FxHashSet::with_capacity_and_hasher(n, Default::default()),
             hits: 0,
             bad_hits: 0,
             total_hits: 0,
-            addr_hits_map: HashMap::with_capacity(1024),
+            addr_hits_map: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             images: Vec::with_capacity(1024),
         }
     }
@@ -583,8 +583,10 @@ impl SampleCtx {
             .filter(|img| img.pid == target_pid)
             .collect();
 
-        let mut by_site: HashMap<(String, u64), u64> = HashMap::with_capacity(1024);
-        let mut by_module: HashMap<String, u64> = HashMap::with_capacity(1024);
+        let mut by_site: FxHashMap<(String, u64), u64> =
+            FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
+        let mut by_module: FxHashMap<String, u64> =
+            FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
 
         let module_of = |ip: u64| -> Option<&Image> {
             target_images
