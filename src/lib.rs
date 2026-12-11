@@ -1,14 +1,13 @@
 use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::Security::*;
 use windows::Win32::System::Diagnostics::Debug::{
-    IMAGEHLP_LINEW64, SYM_LOAD_FLAGS, SYMBOL_INFO, SYMOPT_DEFERRED_LOADS, SYMOPT_LOAD_LINES,
-    SYMOPT_UNDNAME, SymCleanup, SymFromAddr, SymGetLineFromAddrW64, SymInitializeW,
-    SymLoadModuleEx, SymSetOptions,
+    IMAGEHLP_LINEW64, SYM_LOAD_FLAGS, SYMBOL_INFO, SYMOPT_CASE_INSENSITIVE, SYMOPT_DEFERRED_LOADS,
+    SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, SymCleanup, SymFromAddr, SymGetLineFromAddrW64,
+    SymInitializeW, SymLoadModuleExW, SymSetOptions,
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
@@ -25,7 +24,7 @@ use windows::Win32::System::Diagnostics::Etw::{
 #[allow(unused)]
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -362,6 +361,7 @@ pub struct StatsCtx {
     prev_reading: HashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
     total_readings: Vec<u64>,             // total readings to our process, per PMC
     syscall_count: u64,
+    current_tid_by_cpu: HashMap<u16, u32>,
 }
 
 impl Default for StatsCtx {
@@ -375,6 +375,7 @@ impl Default for StatsCtx {
             prev_reading: HashMap::with_capacity(n),
             total_readings: vec![0u64; PMCS_LABEL.len()],
             syscall_count: 0,
+            current_tid_by_cpu: HashMap::with_capacity(n),
         }
     }
 }
@@ -396,7 +397,7 @@ impl StatsCtx {
             .enumerate()
             .map(|(i, c)| (c.to_string(), self.total_readings[i]))
             .chain(std::iter::once((
-                "Syscalls".to_string(),
+                "SystemCalls".to_string(),
                 self.syscall_count,
             )))
             .collect())
@@ -442,11 +443,15 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
             // every cswitch event advances the per-CPU snapshot, even for unrelated threads,
             // https://learn.microsoft.com/en-us/windows/win32/etw/thread-v2
         } else if class == THREAD && opcode == 36 {
-            let outgoing_tid = read_u32(4); // new thread is at 0, old thread at 4
+            // new thread is at 0, old thread at 4
+            let incoming_tid = read_u32(0);
+            let outgoing_tid = read_u32(4);
             // https://learn.microsoft.com/en-us/Windows/Win32/etw/cswitch
 
             let n = ctx.total_readings.len();
             let cpu = r.BufferContext.Anonymous.ProcessorIndex;
+            // track which thread is now running on this CPU
+            ctx.current_tid_by_cpu.insert(cpu, incoming_tid);
 
             for i in 0..r.ExtendedDataCount as usize {
                 let item = &*r.ExtendedData.add(i);
@@ -483,9 +488,14 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
         // https://learn.microsoft.com/en-us/windows/win32/etw/syscallenter
         // https://learn.microsoft.com/en-us/windows/win32/etw/syscallexit
         // SysCallEnter (51) / SysCallExit (52) from the PerfInfo kernel provider,
-        else if class == PERF_INFO && (opcode == 51 || opcode == 52) {
-            let tid = r.EventHeader.ThreadId;
-            if ctx.target_tids.contains(&tid) {
+        else if class == PERF_INFO && opcode == 51 {
+            // SysCallEnter carries no usable pid/tid (header ids are 0xFFFFFFFF),
+            // so attribute it to whichever thread is current on this CPU,
+            // collected from on_cswitch_events
+            let cpu = r.BufferContext.Anonymous.ProcessorIndex;
+            if let Some(tid) = ctx.current_tid_by_cpu.get(&cpu)
+                && ctx.target_tids.contains(tid)
+            {
                 ctx.syscall_count += 1;
             }
         }
@@ -548,10 +558,21 @@ impl Image {
     }
 }
 
+pub struct AggregatedSampleResult {
+    pub hits: u64,
+    pub bad_hits: u64,
+    pub total_hits: u64,
+    pub sites: Vec<(String, u64, u64)>, // module, offset, hits
+    pub modules: Vec<(String, u64)>,    // module, hits
+    pub images: Vec<Image>, // dll or exe images loaded in the target process, for symbolization
+}
+
 impl SampleCtx {
-    pub fn resolve(
+    fn resolve_sites_modules(
         &self,
         target_pid: u32,
+        // sites: module, offset, hits
+        // modules: module, hits
     ) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
         // filter non-target images
         let target_images: Vec<&Image> = self
@@ -581,8 +602,8 @@ impl SampleCtx {
                 None => ("[unknown]", ip),
             };
 
-            *by_module.entry(module.to_string()).or_default() += hits;
             *by_site.entry((module.to_string(), offset)).or_default() += hits;
+            *by_module.entry(module.to_string()).or_default() += hits;
         }
 
         let mut sites: Vec<(String, u64, u64)> =
@@ -594,10 +615,7 @@ impl SampleCtx {
         Ok((sites, modules))
     }
 
-    pub fn finalize(
-        self,
-        target_pid: u32,
-    ) -> Result<(u64, u64, u64, HashMap<u64, u64>, Vec<Image>)> {
+    pub fn finalize(self, target_pid: u32) -> Result<AggregatedSampleResult> {
         if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
             return Err(anyhow!("target process did not start or was not detected"));
         }
@@ -605,50 +623,56 @@ impl SampleCtx {
             return Err(anyhow!("no threads contributed to the target process"));
         }
 
-        // filter non-target images
-        let target_images: Vec<Image> = self
-            .images
-            .iter()
-            .filter(|img| img.pid == target_pid)
-            .cloned()
-            .collect();
+        let (sites, modules) = self.resolve_sites_modules(target_pid)?;
 
-        Ok((
-            self.hits,
-            self.bad_hits,
-            self.total_hits,
-            self.addr_hits_map,
-            target_images,
-        ))
+        Ok(AggregatedSampleResult {
+            hits: self.hits,
+            bad_hits: self.bad_hits,
+            total_hits: self.total_hits,
+            sites,
+            modules,
+            images: self.images,
+        })
     }
 }
 
+#[repr(C)]
 pub struct Symbolizer(HANDLE);
 impl Symbolizer {
     pub fn new(target_exe: &str, target_image: &Image) -> Result<Self> {
         unsafe {
-            let target_str = CString::new(target_exe)?;
+            let mut target_utf16: Vec<u16> = target_exe.encode_utf16().collect();
+            target_utf16.push(0); // null terminator for C string
+            target_utf16.shrink_to_fit();
 
-            SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-            // should be unique non-zero, not some process handle
+            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symsetoptions
+            // set symbol options
+            SymSetOptions(
+                SYMOPT_DEFERRED_LOADS
+                    | SYMOPT_UNDNAME
+                    | SYMOPT_LOAD_LINES
+                    | SYMOPT_CASE_INSENSITIVE,
+            );
+            // hprocess should be unique non-zero, not some process handle
+            // just an identifier for the symbolizer instance, does not get dereferenced
             let h = HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>());
             SymInitializeW(h, PCWSTR::null(), false)?; // false=allowed exited process
 
-            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symloadmoduleex
+            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symloadmoduleexw
             // load address module
-            let r = SymLoadModuleEx(
-                h,                                 // handle process
-                Some(HANDLE::default()),           // handle module file
-                PCSTR(target_str.as_ptr().cast()), // module file name
-                PCSTR::null(),                     // module name, dbghelp sets it
-                target_image.base,                 // loaded address of module
-                target_image.size as u32,
-                Some(std::ptr::null_mut()),      // MODLOAD_DATA, optional
+            let r = SymLoadModuleExW(
+                h,                               // handle process
+                None,                            // handle module file
+                PCWSTR(target_utf16.as_ptr()),   // module file name
+                PCWSTR::null(),                  // module name, dbghelp sets it
+                target_image.base,               // loaded address of dll
+                target_image.size as u32,        // dll bytes size
+                None,                            // MODLOAD_DATA, optional
                 Some(SYM_LOAD_FLAGS::default()), // flags, optional
             );
             if r == 0 {
                 let _ = SymCleanup(h);
-                return Err(anyhow!("failed to SymLoadModuleEx"));
+                return Err(anyhow!("failed to SymLoadModuleExW"));
             }
 
             Ok(Self(h))
@@ -657,7 +681,7 @@ impl Symbolizer {
 
     #[inline(always)]
     pub fn lookup(&self, addr: u64) -> Result<(Option<String>, Option<(String, u32)>)> {
-        let (mut func, mut line_info) = (None, None);
+        let (mut func, mut file_line) = (None, None);
         const MAX_SYM_NAME: usize = 4096;
         let mut buf = vec![
             0u64;
@@ -679,16 +703,18 @@ impl Symbolizer {
                 );
             }
 
-            let mut line = IMAGEHLP_LINEW64::default();
-            line.SizeOfStruct = size_of::<IMAGEHLP_LINEW64>() as u32;
+            let mut line = IMAGEHLP_LINEW64 {
+                SizeOfStruct: size_of::<IMAGEHLP_LINEW64>() as u32,
+                ..Default::default()
+            };
 
             let mut displ_line = 0u32;
             if SymGetLineFromAddrW64(self.0, addr, &mut displ_line, &mut line).is_ok() {
-                line_info = Some((line.FileName.to_string()?, line.LineNumber));
+                file_line = Some((line.FileName.to_string()?, line.LineNumber));
             }
         }
 
-        Ok((func, line_info))
+        Ok((func, file_line))
     }
 }
 impl Drop for Symbolizer {
@@ -709,8 +735,8 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
         let class = r.EventHeader.ProviderId;
         let opcode = r.EventHeader.EventDescriptor.Opcode;
         let data = r.UserData as *const u8;
-        let u32_at = |o: usize| (data.add(o) as *const u32).read_unaligned();
-        let u64_at = |o: usize| (data.add(o) as *const u64).read_unaligned();
+        let u32_at = |offset: usize| (data.add(offset) as *const u32).read_unaligned();
+        let u64_at = |offset: usize| (data.add(offset) as *const u64).read_unaligned();
         let utf16_at = |data: *const u8, offset: usize, len: usize| -> String {
             let n = len.saturating_sub(offset) / 2;
             let p = data.add(offset) as *const u16;

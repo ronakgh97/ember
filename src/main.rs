@@ -110,8 +110,6 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         .stdout(Stdio::null())
         .spawn()?;
     let target_pid = target_process.id();
-    let target_h = open_process(target_pid)?;
-    let _process_guard = ProcessHandleGuard(target_h);
     target_process.wait()?;
 
     ember::stop(session_h)?;
@@ -120,12 +118,13 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         .map_err(|e| anyhow!("failed to join consumer thread: {:?}", e))?;
 
     let c = unsafe { Box::from_raw(ctx) };
-    let (sites, _modules) = c.resolve(target_pid)?;
-    let (hits, _bad_hits, _total_hits, _addr_hits_map, images) = c.finalize(target_pid)?;
+    let result = c.finalize(target_pid)?;
+
+    let sites_hits = result.sites; // sites, offset, hits
+    let total_hits = result.hits; // total hits on target
 
     // find full exe path and name for symbolization
-    let exe_path = std::fs::canonicalize(&target_exe)?;
-    let exe_path = exe_path
+    let exe_path = std::fs::canonicalize(&target_exe)?
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .to_string();
@@ -133,8 +132,8 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .expect("failed to get target executable name");
-
-    let exe_img = images
+    let exe_img = result
+        .images
         .iter()
         .find(|i| i.short_name().eq_ignore_ascii_case(&exe_name));
 
@@ -147,16 +146,21 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     const LIMIT: usize = 12;
 
-    for (module, offset, n) in sites.iter().take(LIMIT) {
+    // iter through all the samples collected, and resolve symbols if possible
+    for (module, offset, hits) in sites_hits.iter().take(LIMIT) {
         let (func, line) = match (&sym, exe_img) {
+            // if symbolizer is available and the module matches the target exe, try to resolve the symbol
             (Some(s), Some(img)) if module.eq_ignore_ascii_case(&exe_name) => {
-                s.lookup(img.base_addr() + offset).unwrap_or((None, None))
+                s.lookup(img.base_addr() + offset)?
             }
+            // fallback to raw sites and modules with offsets
             _ => (None, None),
         };
+        // print always the module and offset,
+        // and optionally the function name and line number
         print!(
-            "{n:>8} {:5.1}%  {module}+{offset:#x}",
-            *n as f64 * 100.0 / hits as f64
+            "{hits:>8} {:5.1}%  {module}+{offset:#x}",
+            (*hits as f64 / total_hits as f64) * 100.0
         );
         if let Some(f) = &func {
             print!("  {f}");
