@@ -1,5 +1,10 @@
-use anyhow::Result;
-use ember::{SessionDropGuard, StatsCtx, available_pmcs, resolve_pmcs};
+use anyhow::{Result, anyhow};
+use ember::{
+    SampleCtx, SessionDropGuard, StatsCtx, available_pmcs, enable_system_profile_privilege,
+    resolve_pmcs,
+};
+use std::ffi::OsString;
+use std::process::{Command, Stdio};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION};
 
@@ -7,35 +12,44 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os();
     let _ = args.next(); // skip program name
 
+    // 'stats' or 'sample'
+    let mode = args
+        .next()
+        .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample'"))?;
+
+    // target executable and its arguments
     let exe = args
         .next()
-        .ok_or_else(|| anyhow::anyhow!("missing target executable"))?;
-
-    // // 'stats' or 'sample'
-    // let mode = args
-    //     .next()
-    //     .ok_or_else(|| anyhow::anyhow!("missing mode: 'stats' or 'sample'"))?;
-    //
-    // match mode.to_str() {
-    //     Some("stats") => {}
-    //     Some("sample") => {}
-    //     _ => return Err(anyhow::anyhow!("invalid mode: must be 'stats' or 'sample'")),
-    // }
-
+        .ok_or_else(|| anyhow!("missing target executable"))?;
     let args = args.collect::<Vec<_>>();
 
-    let pmcs = resolve_pmcs(&available_pmcs()?)?;
-    let state = Box::into_raw(Box::new(StatsCtx::default()));
+    match mode.to_str() {
+        Some("stats") => {
+            stats(exe, args)?;
+        }
+        Some("sample") => {
+            sample(exe, args)?;
+        }
+        _ => return Err(anyhow!("invalid mode: must be 'stats' or 'sample'")),
+    }
 
-    let session_h = ember::start(ember::get_stats_flag())?;
+    Ok(())
+}
+
+fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
+    let pmcs = resolve_pmcs(&available_pmcs()?)?;
+    let ctx = Box::into_raw(Box::new(StatsCtx::default()));
+
+    enable_system_profile_privilege()?;
+    let session_h = ember::start(ember::stats_flags())?;
     let _session_g = SessionDropGuard(session_h);
     ember::configure_pmc(session_h, &pmcs)?;
 
-    let consumer = ember::consume(state.cast(), ember::on_stats_event)?;
+    let consumer = ember::consume(ctx.cast(), ember::on_stats_event)?;
 
-    let mut target_process = std::process::Command::new(exe)
+    let mut target_process = Command::new(&target_exe)
         .args(args)
-        .stdout(std::process::Stdio::null())
+        .stdout(Stdio::null())
         .spawn()?;
     let target_pid = target_process.id();
     let target_h = open_process(target_pid)?;
@@ -45,17 +59,18 @@ fn main() -> Result<()> {
     ember::stop(session_h)?;
     consumer
         .join()
-        .map_err(|e| anyhow::anyhow!("failed to join consumer thread: {:?}", e))?;
+        .map_err(|e| anyhow!("failed to join consumer thread: {:?}", e))?;
 
-    let s = unsafe { Box::from_raw(state) };
-    let pmcs = ember::finalize(*s, pmcs, target_pid)?;
+    let c = unsafe { Box::from_raw(ctx) };
+    let stats = c.finalize(target_pid)?;
 
-    let cycles = pmcs[0].1;
-    let instructions = pmcs[1].1;
-    let llc_ref = pmcs[2].1;
-    let llc_miss = pmcs[3].1;
-    let branch_instructions = pmcs[4].1;
-    let branch_misses = pmcs[5].1;
+    let cycles = stats[0].1;
+    let instructions = stats[1].1;
+    let llc_ref = stats[2].1;
+    let llc_miss = stats[3].1;
+    let branch_instructions = stats[4].1;
+    let branch_misses = stats[5].1;
+    let syscalls = stats[6].1;
 
     let ipc = instructions as f64 / cycles as f64;
     let bpi = branch_instructions as f64 / instructions as f64;
@@ -63,13 +78,14 @@ fn main() -> Result<()> {
     let llc_miss_rate = llc_miss as f64 / llc_ref as f64 * 100.0;
     let branch_miss_rate = branch_misses as f64 / branch_instructions as f64 * 100.0;
 
-    let (user_seconds, kernel_seconds) = get_process_times(target_h)?;
-    let cpu_seconds = user_seconds + kernel_seconds;
+    let (usr_secs, knl_secs) = get_process_times(target_h)?;
+    let cpu_secs = usr_secs + knl_secs;
 
     println!("instruction/cycle: {ipc:.2}");
     println!("branch/instruction: {bpi:.2}");
 
-    println!("cpu-time: {cpu_seconds:.2}s (usr: {user_seconds:.2}s, knl: {kernel_seconds:.2}s)");
+    println!("cpu-time: {cpu_secs:.2}s (usr: {usr_secs:.2}s, knl: {knl_secs:.2}s)");
+    println!("syscalls: {syscalls}");
 
     println!("llc-miss rate: {llc_miss_rate:.2}%");
     println!("branch-miss rate: {branch_miss_rate:.2}%");
@@ -77,15 +93,94 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
+    let pmcs = available_pmcs()?;
+    let ctx = Box::into_raw(Box::new(SampleCtx::default()));
+
+    enable_system_profile_privilege()?;
+    let session_h = ember::start(ember::sample_flags())?;
+    let _session_g = SessionDropGuard(session_h);
+    ember::configure_interval(session_h, &pmcs, 1)?; // default 1ms interval,
+    // no change needed later fck it
+
+    let consumer = ember::consume(ctx.cast(), ember::on_sample_event)?;
+
+    let mut target_process = Command::new(&target_exe)
+        .args(args)
+        .stdout(Stdio::null())
+        .spawn()?;
+    let target_pid = target_process.id();
+    let target_h = open_process(target_pid)?;
+    let _process_guard = ProcessHandleGuard(target_h);
+    target_process.wait()?;
+
+    ember::stop(session_h)?;
+    consumer
+        .join()
+        .map_err(|e| anyhow!("failed to join consumer thread: {:?}", e))?;
+
+    let c = unsafe { Box::from_raw(ctx) };
+    let (sites, _modules) = c.resolve(target_pid)?;
+    let (hits, _bad_hits, _total_hits, _addr_hits_map, images) = c.finalize(target_pid)?;
+
+    // find full exe path and name for symbolization
+    let exe_path = std::fs::canonicalize(&target_exe)?;
+    let exe_path = exe_path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let exe_name = std::path::Path::new(&target_exe)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .expect("failed to get target executable name");
+
+    let exe_img = images
+        .iter()
+        .find(|i| i.short_name().eq_ignore_ascii_case(&exe_name));
+
+    let sym = exe_img.and_then(|img| {
+        ember::Symbolizer::new(&exe_path, img)
+            .map_err(|e| eprintln!("unable to find symbols for {exe_name}: {e}"))
+            .ok()
+    });
+    // let sym: Option<ember::Symbolizer> = None;
+
+    const LIMIT: usize = 12;
+
+    for (module, offset, n) in sites.iter().take(LIMIT) {
+        let (func, line) = match (&sym, exe_img) {
+            (Some(s), Some(img)) if module.eq_ignore_ascii_case(&exe_name) => {
+                s.lookup(img.base_addr() + offset).unwrap_or((None, None))
+            }
+            _ => (None, None),
+        };
+        print!(
+            "{n:>8} {:5.1}%  {module}+{offset:#x}",
+            *n as f64 * 100.0 / hits as f64
+        );
+        if let Some(f) = &func {
+            print!("  {f}");
+        }
+        if let Some((file, l)) = &line {
+            print!("  {file}:{l}");
+        }
+        println!();
+    }
+
+    Ok(())
+}
+
+// these are addons, not related to core ETW system
+
 // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess
-pub fn open_process(pid: u32) -> Result<HANDLE> {
+fn open_process(pid: u32) -> Result<HANDLE> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }
         .map_err(|e| anyhow::anyhow!("failed to OpenProcess: {e}"))?;
     Ok(handle)
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
-pub fn get_process_times(handle: HANDLE) -> Result<(f64, f64)> {
+fn get_process_times(handle: HANDLE) -> Result<(f64, f64)> {
     let mut kernel_time = FILETIME::default();
     let mut user_time = FILETIME::default();
     unsafe {
