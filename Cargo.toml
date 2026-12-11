@@ -9,6 +9,7 @@ name = "ember"
 path = "src/main.rs"
 
 [profile.release]
+lto = true
 debug = true
 
 [dependencies]

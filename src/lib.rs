@@ -568,12 +568,14 @@ pub struct AggregatedSampleResult {
 }
 
 impl SampleCtx {
-    fn resolve_sites_modules(
-        &self,
-        target_pid: u32,
-        // sites: module, offset, hits
-        // modules: module, hits
-    ) -> Result<(Vec<(String, u64, u64)>, Vec<(String, u64)>)> {
+    pub fn finalize(self, target_pid: u32) -> Result<AggregatedSampleResult> {
+        if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
+            return Err(anyhow!("target process did not start or was not detected"));
+        }
+        if self.target_tids.is_empty() {
+            return Err(anyhow!("no threads contributed to the target process"));
+        }
+
         // filter non-target images
         let target_images: Vec<&Image> = self
             .images
@@ -598,8 +600,8 @@ impl SampleCtx {
                 Some(i) => (i.short_name(), ip - i.base), // find the starting address offset
                 // 0xFFFF_8000_0000_0000 is the kernel base address on x64,
                 // so anything above that is a kernel address
-                None if ip >= 0xFFFF_8000_0000_0000 => ("[kernel]", ip),
-                None => ("[unknown]", ip),
+                None if ip >= 0xFFFF_8000_0000_0000 => ("<kernel>", ip),
+                None => ("<unknown>", ip),
             };
 
             *by_site.entry((module.to_string(), offset)).or_default() += hits;
@@ -612,18 +614,6 @@ impl SampleCtx {
 
         let mut modules: Vec<(String, u64)> = by_module.into_iter().collect();
         modules.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        Ok((sites, modules))
-    }
-
-    pub fn finalize(self, target_pid: u32) -> Result<AggregatedSampleResult> {
-        if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
-            return Err(anyhow!("target process did not start or was not detected"));
-        }
-        if self.target_tids.is_empty() {
-            return Err(anyhow!("no threads contributed to the target process"));
-        }
-
-        let (sites, modules) = self.resolve_sites_modules(target_pid)?;
 
         Ok(AggregatedSampleResult {
             hits: self.hits,
@@ -638,6 +628,7 @@ impl SampleCtx {
 
 #[repr(C)]
 pub struct Symbolizer(HANDLE);
+type SymbolInfo = (Option<String>, Option<(String, u32)>); // function name, (file name, line number)
 impl Symbolizer {
     pub fn new(target_exe: &str, target_image: &Image) -> Result<Self> {
         unsafe {
@@ -678,9 +669,8 @@ impl Symbolizer {
             Ok(Self(h))
         }
     }
-
     #[inline(always)]
-    pub fn lookup(&self, addr: u64) -> Result<(Option<String>, Option<(String, u32)>)> {
+    pub fn lookup(&self, addr: u64) -> Result<SymbolInfo> {
         let (mut func, mut file_line) = (None, None);
         const MAX_SYM_NAME: usize = 4096;
         let mut buf = vec![

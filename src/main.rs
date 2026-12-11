@@ -144,31 +144,52 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     });
     // let sym: Option<ember::Symbolizer> = None;
 
+    let short_path = |path: &str| -> String {
+        let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
+
+        match parts.len() {
+            0 => path.to_string(),
+            1 => parts[0].to_string(),
+            2 => format!("{}/{}", parts[0], parts[1]),
+            n => format!(".../{}/{}/{}", parts[n - 3], parts[n - 2], parts[n - 1]),
+        }
+    };
+
     const LIMIT: usize = 12;
 
+    println!("total samples: {total_hits}");
+    println!("unique samples: {}", sites_hits.len());
+    println!();
+    println!(
+        "{:>8}  {:>8}  {:<30}  {:<40}  {:<30}",
+        "hits", "percent", "module+offset", "function", "file:line"
+    );
     // iter through all the samples collected, and resolve symbols if possible
     for (module, offset, hits) in sites_hits.iter().take(LIMIT) {
-        let (func, line) = match (&sym, exe_img) {
+        let (func, file_line) = match (&sym, exe_img) {
             // if symbolizer is available and the module matches the target exe, try to resolve the symbol
             (Some(s), Some(img)) if module.eq_ignore_ascii_case(&exe_name) => {
-                s.lookup(img.base_addr() + offset)?
+                s.lookup(img.base_addr() + offset).unwrap_or((None, None))
             }
             // fallback to raw sites and modules with offsets
             _ => (None, None),
         };
         // print always the module and offset,
         // and optionally the function name and line number
-        print!(
-            "{hits:>8} {:5.1}%  {module}+{offset:#x}",
-            (*hits as f64 / total_hits as f64) * 100.0
+        println!(
+            "{:>8}  {:>7.2}%  {:<30}  {:<40}  {:<30}",
+            hits,
+            (*hits as f64 / total_hits as f64) * 100.0,
+            format!("{module}+{offset:#x}"),
+            func.unwrap_or("<unavailable>".to_string()),
+            file_line
+                .map(|(file, line)| format!("{}:{}", short_path(&file), line))
+                .unwrap_or("<unavailable>".to_string())
         );
-        if let Some(f) = &func {
-            print!("  {f}");
-        }
-        if let Some((file, l)) = &line {
-            print!("  {file}:{l}");
-        }
-        println!();
+    }
+
+    if sites_hits.len() > LIMIT {
+        println!("... and {} more samples", sites_hits.len() - LIMIT);
     }
 
     Ok(())
