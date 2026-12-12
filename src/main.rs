@@ -4,7 +4,7 @@ use ember::{
     resolve_pmcs,
 };
 use std::ffi::OsString;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION};
 
@@ -47,10 +47,7 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     let consumer = ember::consume(ctx.cast(), ember::on_stats_event)?;
 
-    let mut target_process = Command::new(&target_exe)
-        .args(args)
-        .stdout(Stdio::null())
-        .spawn()?;
+    let mut target_process = spawn_target(&target_exe, args)?;
     let target_pid = target_process.id();
     let target_h = open_process(target_pid)?;
     let _process_guard = ProcessHandleGuard(target_h);
@@ -84,7 +81,7 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     println!("instruction/cycle: {ipc:.2}");
     println!("branch/instruction: {bpi:.2}");
 
-    println!("cpu-time: {cpu_secs:.2}s (usr: {usr_secs:.2}s, knl: {knl_secs:.2}s)");
+    println!("cpus-time: {cpu_secs:.2}s (usr: {usr_secs:.2}s, knl: {knl_secs:.2}s)");
     println!("syscalls: {syscalls}");
 
     println!("llc-miss rate: {llc_miss_rate:.2}%");
@@ -105,10 +102,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     let consumer = ember::consume(ctx.cast(), ember::on_sample_event)?;
 
-    let mut target_process = Command::new(&target_exe)
-        .args(args)
-        .stdout(Stdio::null())
-        .spawn()?;
+    let mut target_process = spawn_target(&target_exe, args)?;
     let target_pid = target_process.id();
     target_process.wait()?;
 
@@ -124,7 +118,8 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let total_hits = result.hits; // total hits on target
 
     // find full exe path and name for symbolization
-    let exe_path = std::fs::canonicalize(&target_exe)?
+    let exe_path = std::fs::canonicalize(&target_exe)
+        .map_err(|e| anyhow!("failed to canonicalize target executable path: {:?}", e))?
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .to_string();
@@ -193,6 +188,15 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn spawn_target(target_exe: &OsString, args: Vec<OsString>) -> Result<Child> {
+    let p = Command::new(target_exe)
+        .args(args)
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow!("failed to spawn target process: {:?}", e))?;
+    Ok(p)
 }
 
 // these are addons, not related to core ETW system

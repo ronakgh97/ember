@@ -19,7 +19,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO, ProcessTrace, StartTraceW,
     TRACE_PROFILE_INTERVAL, TracePmcCounterListInfo, TracePmcEventListInfo,
     TraceProfileSourceListInfo, TraceQueryInformation, TraceSampledProfileIntervalInfo,
-    TraceSetInformation, WNODE_FLAG_TRACED_GUID,
+    TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
 #[allow(unused)]
 use windows::Win32::System::Performance::*;
@@ -109,6 +109,10 @@ const IMAGE: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
 
 // https://learn.microsoft.com/en-us/windows/win32/etw/perfinfo
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
+
+#[allow(unused)]
+// https://learn.microsoft.com/en-us/windows/win32/etw/stackwalk
+const STACK_WALK: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
 
 #[allow(unused)]
 const KERNEL_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
@@ -279,6 +283,27 @@ pub fn configure_interval(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource], per_ms: u3
             TraceSampledProfileIntervalInfo,
             intvl.as_ptr().cast(),
             size_of_val(&intvl) as u32,
+        )
+        .ok()?;
+    }
+    Ok(())
+}
+
+#[allow(unused)]
+pub fn configure_stackwalk(h: CONTROLTRACE_HANDLE) -> Result<()> {
+    let _ = h;
+    let ev = [CLASSIC_EVENT_ID {
+        EventGuid: PERF_INFO,
+        Type: 46,
+        Reserved: [0; 7],
+    }];
+    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ne-evntrace-trace_query_info_class
+    unsafe {
+        TraceSetInformation(
+            h,
+            TraceStackTracingInfo,
+            ev.as_ptr().cast(),
+            size_of_val(&ev) as u32,
         )
         .ok()?;
     }

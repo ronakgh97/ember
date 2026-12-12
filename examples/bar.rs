@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
-const N: usize = 64 << 20;
-const ITERATIONS: usize = 678_901_234;
+const N: usize = 56 << 20;
+const ITERATIONS: usize = 890_123_456;
 
 fn main() {
     let values: Vec<u64> = (0..N)

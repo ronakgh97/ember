@@ -9,19 +9,19 @@ sudo ember stats target\x86_64-pc-windows-msvc\release\examples\foo.exe
 
 instruction/cycle: 0.07
 branch/instruction: 0.17
-cpu-time: 11.70s (usr: 11.41s, knl: 0.30s)
+cpus-time: 11.70s (usr: 11.41s, knl: 0.30s)
 syscalls: 525
 llc-miss rate: 84.52%
 branch-miss rate: 16.69%
 
 sudo ember stats target\x86_64-pc-windows-msvc\release\examples\bar.exe
 
-instruction/cycle: 2.01
+instruction/cycle: 2.09
 branch/instruction: 0.07
-cpu-time: 0.58s (usr: 0.53s, knl: 0.05s)
-syscalls: 517
-llc-miss rate: 71.71%
-branch-miss rate: 0.06%
+cpus-time: 0.78s (usr: 0.70s, knl: 0.08s)
+syscalls: 518
+llc-miss rate: 70.50%
+branch-miss rate: 0.05%
 
 sudo ember sample target\x86_64-pc-windows-msvc\release\examples\gemm.exe
 
