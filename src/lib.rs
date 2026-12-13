@@ -140,7 +140,6 @@ pub fn sample_flags() -> EVENT_TRACE_FLAG {
         | EVENT_TRACE_FLAG_IMAGE_LOAD
 }
 
-#[inline]
 pub fn enable_system_profile_privilege() -> Result<()> {
     unsafe {
         let mut token = HANDLE::default();
@@ -552,8 +551,8 @@ impl Default for SampleCtx {
             bad_hits: 0,
             total_hits: 0,
             images: Vec::with_capacity(1024),
-            addr_hits_map: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
-            stackwalk_map: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
+            addr_hits_map: FxHashMap::with_capacity_and_hasher(2048, Default::default()),
+            stackwalk_map: FxHashMap::with_capacity_and_hasher(768, Default::default()),
         }
     }
 }
@@ -588,8 +587,7 @@ pub struct AggregatedSampleResult {
     pub hits: u64,
     pub bad_hits: u64,
     pub total_hits: u64,
-    pub sites_info: Vec<(String, u64, u64)>, // module, offset, hits
-    pub modules_info: Vec<(String, u64)>,    // module, hits
+    pub modules_info: Vec<(String, u64, u64)>, // module, offset, hits
     pub images: Vec<Image>, // dll or exe images loaded in the target process, for symbolization
     stackwalk_map: FxHashMap<Vec<u64>, u64>, // stackwalk (leaf order) -> hits map
 }
@@ -617,7 +615,7 @@ impl AggregatedSampleResult {
             // try to resolve the symbol if possible, otherwise fallback to module+offset
             sym.and_then(|s| s.lookup(ip).ok())
                 .and_then(|(f, _)| f)
-                .unwrap_or_else(|| format!("{}+{:#x}", img.short_name(), ip - img.base))
+                .unwrap_or_else(|| format!("{}+{:#x}", img.short_name(), ip - img.base)) // ip > base, ofc
         };
 
         // (func_name, total_hits, self_hits)
@@ -649,7 +647,7 @@ impl AggregatedSampleResult {
             .into_iter()
             .map(|(func, (self_hits, total_hits))| (func, total_hits, self_hits))
             .collect();
-        samples.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        samples.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         samples
     }
 }
@@ -664,7 +662,7 @@ impl SampleCtx {
         }
 
         // filter non-target images
-        let images: Vec<Image> = self
+        let target_images: Vec<Image> = self
             .images
             .into_iter()
             .filter(|img| img.pid == target_pid)
@@ -676,7 +674,7 @@ impl SampleCtx {
             FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
 
         let module_of = |ip: u64| -> Option<&Image> {
-            images
+            target_images
                 .iter()
                 .find(|img| ip >= img.base && ip < img.base + img.size)
         };
@@ -696,20 +694,16 @@ impl SampleCtx {
             *by_module.entry(module.to_string()).or_default() += hits;
         }
 
-        let mut sites: Vec<(String, u64, u64)> =
+        let mut sites_info: Vec<(String, u64, u64)> =
             by_site.into_iter().map(|((m, o), h)| (m, o, h)).collect();
-        sites.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-
-        let mut modules: Vec<(String, u64)> = by_module.into_iter().collect();
-        modules.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        sites_info.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
 
         Ok(AggregatedSampleResult {
             hits: self.hits,
             bad_hits: self.bad_hits,
             total_hits: self.total_hits,
-            sites_info: sites,
-            modules_info: modules,
-            images,
+            modules_info: sites_info,
+            images: target_images,
             stackwalk_map: self.stackwalk_map,
         })
     }
@@ -819,16 +813,17 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
         let utf16_at = |data: *const u8, offset: usize, len: usize| -> String {
             let n = len.saturating_sub(offset) / 2;
             let p = data.add(offset) as *const u16;
-            let mut v = Vec::with_capacity(n);
-            for i in 0..n {
-                let c = p.add(i).read_unaligned();
-                // null terminator, stop reading
-                if c == 0 {
-                    break;
-                }
-                v.push(c);
+            // read the UTF-16 units until we hit a null terminator
+            let units = (0..n)
+                .map(|i| p.add(i).read_unaligned())
+                .take_while(|&c| c != 0);
+
+            let mut str = String::with_capacity(n.saturating_mul(3));
+            for c in char::decode_utf16(units) {
+                str.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
             }
-            String::from_utf16_lossy(&v)
+            str.shrink_to_fit();
+            str
         };
 
         if class == PROCESS && opcode == 1 {

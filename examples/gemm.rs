@@ -15,7 +15,7 @@ fn main() {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(always)]
 fn gemm(
     m: usize,
     n: usize,
@@ -86,7 +86,6 @@ fn gemm_blocked<const TA: bool, const TB: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn micro_kernel_4x4<const TA: bool, const TB: bool>(
@@ -103,11 +102,11 @@ fn micro_kernel_4x4<const TA: bool, const TB: bool>(
     rows: usize,
     cols: usize,
 ) {
-    let mut acc = [[0.0f32; crate::MR]; crate::NR];
+    let mut acc = [[0.0f32; MR]; NR];
 
     for p in 0..k {
-        let mut av = [0.0f32; crate::MR];
-        let mut bv = [0.0f32; crate::NR];
+        let mut av = [0.0f32; MR];
+        let mut bv = [0.0f32; NR];
         for (r, av) in av.iter_mut().enumerate().take(rows) {
             let ai = if TA {
                 p + (i + r) * lda

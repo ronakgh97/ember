@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use colored::Colorize;
 use ember::{
     SampleCtx, SessionDropGuard, StatsCtx, available_pmcs, enable_system_profile_privilege,
     resolve_pmcs,
@@ -12,25 +13,32 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os();
     let _ = args.next(); // skip program name
 
-    // 'stats' or 'sample'
-    let mode = args
+    let subcommand = args
         .next()
-        .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample'"))?;
+        .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample' or 'usage'"))?;
 
-    // target executable and its arguments
-    let exe = args
-        .next()
-        .ok_or_else(|| anyhow!("missing target executable"))?;
-    let args = args.collect::<Vec<_>>();
+    match subcommand.to_str() {
+        Some("stats") | Some("sample") => {
+            let exe = args
+                .next()
+                .ok_or_else(|| anyhow!("missing target executable"))?;
 
-    match mode.to_str() {
-        Some("stats") => {
-            stats(exe, args)?;
+            let args = args.collect::<Vec<_>>();
+
+            match subcommand.to_str() {
+                Some("stats") => stats(exe, args)?,
+                Some("sample") => sample(exe, args)?,
+                _ => unreachable!(),
+            }
         }
-        Some("sample") => {
-            sample(exe, args)?;
+        Some("usage") => {
+            println!("usage: ember <stats|sample> <target_exe> [target_args...]");
         }
-        _ => return Err(anyhow!("invalid mode: must be 'stats' or 'sample'")),
+        _ => {
+            return Err(anyhow!(
+                "invalid subcommand: must be 'stats', 'sample', or 'usage'"
+            ));
+        }
     }
 
     Ok(())
@@ -97,6 +105,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     enable_system_profile_privilege()?;
     let session_h = ember::start(ember::sample_flags())?;
     let _session_g = SessionDropGuard(session_h);
+    ember::configure_stackwalk(session_h)?;
     ember::configure_interval(session_h, &pmcs, 1)?; // default 1ms interval,
     // no change needed later fck it
 
@@ -114,8 +123,8 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let c = unsafe { Box::from_raw(ctx) };
     let result = c.finalize(target_pid)?;
 
-    let sites_hits = result.sites; // sites, offset, hits
-    let total_hits = result.hits; // total hits on target
+    let total_hits = &result.hits; // total hits on target
+    let mods_info = &result.modules_info; // modules, offset, hits
 
     // find full exe path and name for symbolization
     let exe_path = std::fs::canonicalize(&target_exe)
@@ -153,14 +162,17 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     const LIMIT: usize = 12;
 
     println!("total samples: {total_hits}");
-    println!("unique samples: {}", sites_hits.len());
-    println!();
+    println!("unique samples: {}", mods_info.len());
     println!(
-        "{:>8}  {:>8}  {:<30}  {:<40}  {:<30}",
-        "hits", "percent", "module+offset", "function", "file:line"
+        "{}",
+        format!(
+            "{:>8}  {:>8}  {:<20}  {:<40}  {:<30}",
+            "hits", "percent", "module+offset", "function", "file:line"
+        )
+        .underline()
     );
     // iter through all the samples collected, and resolve symbols if possible
-    for (module, offset, hits) in sites_hits.iter().take(LIMIT) {
+    for (module, offset, hits) in mods_info.iter().take(LIMIT) {
         let (func, file_line) = match (&sym, exe_img) {
             // if symbolizer is available and the module matches the target exe, try to resolve the symbol
             (Some(s), Some(img)) if module.eq_ignore_ascii_case(&exe_name) => {
@@ -172,9 +184,9 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         // print always the module and offset,
         // and optionally the function name and line number
         println!(
-            "{:>8}  {:>7.2}%  {:<30}  {:<40}  {:<30}",
+            "{:>8}  {:>7.2}%  {:<20}  {:<40}  {:<30}",
             hits,
-            (*hits as f64 / total_hits as f64) * 100.0,
+            (*hits as f64 / *total_hits as f64) * 100.0,
             format!("{module}+{offset:#x}"),
             func.unwrap_or("<unavailable>".to_string()),
             file_line
@@ -183,8 +195,46 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         );
     }
 
-    if sites_hits.len() > LIMIT {
-        println!("... and {} more samples", sites_hits.len() - LIMIT);
+    if mods_info.len() > LIMIT {
+        println!("... and {} more samples", mods_info.len() - LIMIT);
+    }
+
+    let funcs = result.aggregate_stackwalks(&exe_name, sym.as_ref());
+    let stack_total: u64 = funcs.iter().map(|(_, _, self_hits)| *self_hits).sum();
+
+    let truncate_fn = |func: &str| -> String {
+        if func.len() > 60 {
+            let mut s = func.to_string();
+            s.truncate(57);
+            s.push_str("...");
+            s
+        } else {
+            func.to_string()
+        }
+    };
+
+    println!();
+    println!("stack samples: {stack_total}");
+    println!("unique samples: {}", funcs.len());
+    println!(
+        "{}",
+        format!(
+            "{:>8}  {:>8}     {:<30}",
+            "self%", "total%", "function or modules+offset"
+        )
+        .underline()
+    );
+    for (func, total, self_hits) in funcs.iter().take(LIMIT) {
+        println!(
+            "{:>7.2}%  {:>8.2}%     {:<30}",
+            (*self_hits as f64 / stack_total as f64) * 100.0,
+            (*total as f64 / stack_total as f64) * 100.0,
+            truncate_fn(func),
+        );
+    }
+
+    if funcs.len() > LIMIT {
+        println!("... and {} more samples", funcs.len() - LIMIT);
     }
 
     Ok(())
