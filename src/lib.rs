@@ -110,7 +110,6 @@ const IMAGE: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
 // https://learn.microsoft.com/en-us/windows/win32/etw/perfinfo
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 
-#[allow(unused)]
 // https://learn.microsoft.com/en-us/windows/win32/etw/stackwalk
 const STACK_WALK: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
 
@@ -244,16 +243,16 @@ pub fn configure_pmc(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
     unsafe {
         TraceSetInformation(
             h,
-            TracePmcCounterListInfo,
-            ids.as_ptr().cast(),
-            size_of_val(&ids) as u32,
+            TracePmcEventListInfo,
+            ev.as_ptr().cast(),
+            (ev.len() * size_of::<CLASSIC_EVENT_ID>()) as u32,
         )
         .ok()?;
         TraceSetInformation(
             h,
-            TracePmcEventListInfo,
-            ev.as_ptr().cast(),
-            size_of_val(&ev) as u32,
+            TracePmcCounterListInfo,
+            ids.as_ptr().cast(),
+            (ids.len() * size_of::<u32>()) as u32,
         )
         .ok()?;
     }
@@ -282,14 +281,14 @@ pub fn configure_interval(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource], per_ms: u3
             CONTROLTRACE_HANDLE::default(),
             TraceSampledProfileIntervalInfo,
             intvl.as_ptr().cast(),
-            size_of_val(&intvl) as u32,
+            (intvl.len() * size_of::<TRACE_PROFILE_INTERVAL>()) as u32,
         )
         .ok()?;
     }
     Ok(())
 }
 
-#[allow(unused)]
+#[inline]
 pub fn configure_stackwalk(h: CONTROLTRACE_HANDLE) -> Result<()> {
     let _ = h;
     let ev = [CLASSIC_EVENT_ID {
@@ -303,7 +302,7 @@ pub fn configure_stackwalk(h: CONTROLTRACE_HANDLE) -> Result<()> {
             h,
             TraceStackTracingInfo,
             ev.as_ptr().cast(),
-            size_of_val(&ev) as u32,
+            (ev.len() * size_of::<CLASSIC_EVENT_ID>()) as u32,
         )
         .ok()?;
     }
@@ -532,11 +531,12 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
 pub struct SampleCtx {
     target_pid: Option<u32>,
     target_tids: FxHashSet<u32>,
-    hits: u64,                          // all hits to our process
-    bad_hits: u64,                      // number of malformed events received
-    total_hits: u64,                    // all hits to all processes
-    addr_hits_map: FxHashMap<u64, u64>, // instruction address -> hits map
-    images: Vec<Image>,                 // loaded images in the system
+    hits: u64,                               // all hits to our process
+    bad_hits: u64,                           // number of malformed events received
+    total_hits: u64,                         // all hits to all processes
+    images: Vec<Image>,                      // loaded images in the system
+    addr_hits_map: FxHashMap<u64, u64>,      // instruction address -> hits map
+    stackwalk_map: FxHashMap<Vec<u64>, u64>, // stackwalk (leaf order) -> hits map
 }
 
 impl Default for SampleCtx {
@@ -551,8 +551,9 @@ impl Default for SampleCtx {
             hits: 0,
             bad_hits: 0,
             total_hits: 0,
-            addr_hits_map: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             images: Vec::with_capacity(1024),
+            addr_hits_map: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
+            stackwalk_map: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
         }
     }
 }
@@ -587,9 +588,70 @@ pub struct AggregatedSampleResult {
     pub hits: u64,
     pub bad_hits: u64,
     pub total_hits: u64,
-    pub sites: Vec<(String, u64, u64)>, // module, offset, hits
-    pub modules: Vec<(String, u64)>,    // module, hits
+    pub sites_info: Vec<(String, u64, u64)>, // module, offset, hits
+    pub modules_info: Vec<(String, u64)>,    // module, hits
     pub images: Vec<Image>, // dll or exe images loaded in the target process, for symbolization
+    stackwalk_map: FxHashMap<Vec<u64>, u64>, // stackwalk (leaf order) -> hits map
+}
+
+impl AggregatedSampleResult {
+    pub fn aggregate_stackwalks(
+        &self,
+        target_exe: &str,
+        sym: Option<&Symbolizer>,
+    ) -> Vec<(String, u64, u64)> {
+        let name_of = |ip: u64| -> String {
+            if ip >= 0xFFFF_8000_0000_0000 {
+                return "<kernel>".to_string();
+            }
+            let Some(img) = self
+                .images
+                .iter()
+                .find(|i| ip >= i.base && ip < i.base + i.size)
+            else {
+                return "<unknown>".to_string();
+            };
+            if !img.short_name().eq_ignore_ascii_case(target_exe) {
+                return img.short_name().to_string(); // other dll module name only
+            }
+            // try to resolve the symbol if possible, otherwise fallback to module+offset
+            sym.and_then(|s| s.lookup(ip).ok())
+                .and_then(|(f, _)| f)
+                .unwrap_or_else(|| format!("{}+{:#x}", img.short_name(), ip - img.base))
+        };
+
+        // (func_name, total_hits, self_hits)
+        let mut func_samples =
+            FxHashMap::with_capacity_and_hasher(self.stackwalk_map.len(), Default::default());
+
+        for (frames, hits) in &self.stackwalk_map {
+            if frames.is_empty() {
+                continue;
+            }
+            let mut seen: Vec<String> = Vec::with_capacity(frames.len());
+            for (i, ip) in frames.iter().enumerate() {
+                let name = name_of(*ip);
+                // same function can appear twice in one stack (recursion);
+                // count it once per stack
+                if seen.contains(&name) {
+                    continue;
+                }
+                seen.push(name.clone());
+                let e = func_samples.entry(name).or_insert((0, 0));
+                e.1 += hits; // total: this function is somewhere in the stack
+                if i == 0 {
+                    e.0 += hits; // self: the sample was inside this function
+                }
+            }
+        }
+
+        let mut samples: Vec<(String, u64, u64)> = func_samples
+            .into_iter()
+            .map(|(func, (self_hits, total_hits))| (func, total_hits, self_hits))
+            .collect();
+        samples.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        samples
+    }
 }
 
 impl SampleCtx {
@@ -602,9 +664,9 @@ impl SampleCtx {
         }
 
         // filter non-target images
-        let target_images: Vec<&Image> = self
+        let images: Vec<Image> = self
             .images
-            .iter()
+            .into_iter()
             .filter(|img| img.pid == target_pid)
             .collect();
 
@@ -614,9 +676,8 @@ impl SampleCtx {
             FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
 
         let module_of = |ip: u64| -> Option<&Image> {
-            target_images
+            images
                 .iter()
-                .copied()
                 .find(|img| ip >= img.base && ip < img.base + img.size)
         };
 
@@ -646,9 +707,10 @@ impl SampleCtx {
             hits: self.hits,
             bad_hits: self.bad_hits,
             total_hits: self.total_hits,
-            sites,
-            modules,
-            images: self.images,
+            sites_info: sites,
+            modules_info: modules,
+            images,
+            stackwalk_map: self.stackwalk_map,
         })
     }
 }
@@ -699,7 +761,7 @@ impl Symbolizer {
     #[inline(always)]
     pub fn lookup(&self, addr: u64) -> Result<SymbolInfo> {
         let (mut func, mut file_line) = (None, None);
-        const MAX_SYM_NAME: usize = 4096;
+        const MAX_SYM_NAME: usize = 8192; // 8KB
         let mut buf = vec![
             0u64;
             (size_of::<SYMBOL_INFO>() + MAX_SYM_NAME)
@@ -809,6 +871,31 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
                 pid: u32_at(16),
                 name: utf16_at(data, 56, len),
             });
+        }
+        // https://learn.microsoft.com/en-us/windows/win32/etw/stackwalk-event
+        else if class == STACK_WALK && opcode == 32 {
+            let len = r.UserDataLength as usize;
+            // stackwalk event payload: timestamp@0, pid@8, tid@12, frames@16 (x64)
+            if len < 24 {
+                ctx.bad_hits += 1;
+                return;
+            }
+            let tid = u32_at(12);
+            // no of stack frames, each frame is 8 bytes
+            let depth = (len - 16) / 8;
+            if !ctx.target_tids.contains(&tid) {
+                return;
+            }
+            // frames are leaf-first, so when the sample was taken inside the kernel
+            // (e.g. in a syscall) the top frames are kernel addresses and the
+            // user frames are below them
+            let start = (0..depth).find(|&i| u64_at(16 + i * 8) < 0xFFFF_8000_0000_0000);
+            // skip only the leading kernel frames
+            // instead of discarding the whole stack
+            if let Some(start) = start {
+                let frames: Vec<u64> = (start..depth).map(|i| u64_at(16 + i * 8)).collect();
+                *ctx.stackwalk_map.entry(frames).or_default() += 1;
+            }
         }
     }
 }
