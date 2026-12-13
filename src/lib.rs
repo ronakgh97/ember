@@ -610,7 +610,7 @@ impl AggregatedSampleResult {
                 return "<unknown>".to_string();
             };
             if !img.short_name().eq_ignore_ascii_case(target_exe) {
-                return img.short_name().to_string(); // other dll module name only
+                return format!("{}+{:#x}", img.short_name(), ip - img.base);
             }
             // try to resolve the symbol if possible, otherwise fallback to module+offset
             sym.and_then(|s| s.lookup(ip).ok())

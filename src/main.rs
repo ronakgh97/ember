@@ -5,9 +5,17 @@ use ember::{
     resolve_pmcs,
 };
 use std::ffi::OsString;
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::core::PWSTR;
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os();
@@ -45,6 +53,9 @@ fn main() -> Result<()> {
 }
 
 fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let spinner_handle = start_spinner(Arc::clone(&flag));
+
     let pmcs = resolve_pmcs(&available_pmcs()?)?;
     let ctx = Box::into_raw(Box::new(StatsCtx::default()));
 
@@ -86,6 +97,9 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let (usr_secs, knl_secs) = get_process_times(target_h)?;
     let cpu_secs = usr_secs + knl_secs;
 
+    flag.store(true, Ordering::Relaxed); // stop spinner
+    let _ = spinner_handle.join();
+
     println!("instruction/cycle: {ipc:.2}");
     println!("branch/instruction: {bpi:.2}");
 
@@ -99,6 +113,9 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 }
 
 fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let spinner_handle = start_spinner(Arc::clone(&flag));
+
     let pmcs = available_pmcs()?;
     let ctx = Box::into_raw(Box::new(SampleCtx::default()));
 
@@ -113,6 +130,16 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     let mut target_process = spawn_target(&target_exe, args)?;
     let target_pid = target_process.id();
+    let target_exe_path = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target_pid)?;
+        let _g = ProcessHandleGuard(h);
+
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)?;
+        String::from_utf16_lossy(&buf[..len as usize])
+    };
+
     target_process.wait()?;
 
     ember::stop(session_h)?;
@@ -127,22 +154,17 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let mods_info = &result.modules_info; // modules, offset, hits
 
     // find full exe path and name for symbolization
-    let exe_path = std::fs::canonicalize(&target_exe)
-        .map_err(|e| anyhow!("failed to canonicalize target executable path: {:?}", e))?
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
-    let exe_name = std::path::Path::new(&target_exe)
+    let exe_name = std::path::Path::new(&target_exe_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .expect("failed to get target executable name");
+        .ok_or_else(|| anyhow!("failed to get target executable name"))?;
     let exe_img = result
         .images
         .iter()
         .find(|i| i.short_name().eq_ignore_ascii_case(&exe_name));
 
     let sym = exe_img.and_then(|img| {
-        ember::Symbolizer::new(&exe_path, img)
+        ember::Symbolizer::new(&target_exe_path, img)
             .map_err(|e| eprintln!("unable to find symbols for {exe_name}: {e}"))
             .ok()
     });
@@ -158,6 +180,9 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
             n => format!(".../{}/{}/{}", parts[n - 3], parts[n - 2], parts[n - 1]),
         }
     };
+
+    flag.store(true, Ordering::Relaxed); // stop spinner
+    let _ = spinner_handle.join();
 
     const LIMIT: usize = 12;
 
@@ -247,6 +272,27 @@ fn spawn_target(target_exe: &OsString, args: Vec<OsString>) -> Result<Child> {
         .spawn()
         .map_err(|e| anyhow!("failed to spawn target process: {:?}", e))?;
     Ok(p)
+}
+
+fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
+    std::thread::spawn(move || -> Result<()> {
+        let mut i = 0;
+        const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+        print!("\x1b[?25l"); // hide cursor
+        std::io::stdout().flush()?;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            print!("\r{}", SPINNER[i]);
+            i = (i + 1) % SPINNER.len();
+            std::io::stdout().flush()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        print!("\r\x1b[2K\x1b[?25h"); // erase line and show cursor
+        std::io::stdout().flush()?;
+        Ok(())
+    })
 }
 
 // these are addons, not related to core ETW system

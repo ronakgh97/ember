@@ -2,7 +2,7 @@
 name = "ember"
 version = "1.0.0"
 edition = "2024"
-description = "Minimal windows profiler using ETW system"
+description = "Minimal x64 windows profiler using ETW system & Win32 API"
 
 [[bin]]
 name = "ember"
