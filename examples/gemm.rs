@@ -8,10 +8,12 @@ fn main() {
     let a = vec![0.0f32; M * K];
     let b = vec![0.0f32; K * N];
     let mut c = vec![0.0f32; M * N];
+
     black_box(&a);
     black_box(&b);
     black_box(&mut c);
-    gemm(M, N, K, 1.0, &a, K, &b, N, 0.0, &mut c, N, true, true);
+    gemm(M, N, K, 1.265, &a, K, &b, N, 8.96, &mut c, N, true, true);
+    gemm(M, N, K, 1.265, &a, K, &b, N, 8.96, &mut c, N, true, false);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -23,7 +23,7 @@ fn main() -> Result<()> {
 
     let subcommand = args
         .next()
-        .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample' or 'usage'"))?;
+        .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample' or 'help'"))?;
 
     match subcommand.to_str() {
         Some("stats") | Some("sample") => {
@@ -39,8 +39,15 @@ fn main() -> Result<()> {
                 _ => unreachable!(),
             }
         }
-        Some("usage") => {
-            println!("usage: ember <stats|sample> <target_exe> [target_args...]");
+        Some("help") => {
+            println!(
+                "{}",
+                "ember is a minimal straightforward profiler for x64 Windows".bold()
+            );
+            println!("Usage: ember <mode> <target_exe> [target_args]");
+            println!("Modes:");
+            println!("  stats  - collect performance counters and system metrics");
+            println!("  sample - collect stack samples and aggregate them");
         }
         _ => {
             return Err(anyhow!(
@@ -186,15 +193,15 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     const LIMIT: usize = 12;
 
-    println!("total samples: {total_hits}");
-    println!("unique samples: {}", mods_info.len());
+    println!("total samples: {total_hits} (unique: {})", mods_info.len());
     println!(
         "{}",
         format!(
-            "{:>8}  {:>8}  {:<20}  {:<40}  {:<30}",
-            "hits", "percent", "module+offset", "function", "file:line"
+            "{:>8}  {:>8}   {:<25}  {:<30}  {:<30}",
+            "samples", "percent%", "module+offset", "function", "file:line"
         )
         .underline()
+        .bold()
     );
     // iter through all the samples collected, and resolve symbols if possible
     for (module, offset, hits) in mods_info.iter().take(LIMIT) {
@@ -209,7 +216,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         // print always the module and offset,
         // and optionally the function name and line number
         println!(
-            "{:>8}  {:>7.2}%  {:<20}  {:<40}  {:<30}",
+            "{:>8}  {:>8.2}   {:<25}  {:<30}  {:<30}",
             hits,
             (*hits as f64 / *total_hits as f64) * 100.0,
             format!("{module}+{offset:#x}"),
@@ -239,19 +246,19 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     };
 
     println!();
-    println!("stack samples: {stack_total}");
-    println!("unique samples: {}", funcs.len());
+    println!("stack samples: {stack_total} (unique: {})", funcs.len());
     println!(
         "{}",
         format!(
-            "{:>8}  {:>8}     {:<30}",
+            "{:>8}  {:>8}       {:<30}",
             "self%", "total%", "function or modules+offset"
         )
         .underline()
+        .bold()
     );
     for (func, total, self_hits) in funcs.iter().take(LIMIT) {
         println!(
-            "{:>7.2}%  {:>8.2}%     {:<30}",
+            "{:>8.2}  {:>8.2}   {:<30}",
             (*self_hits as f64 / stack_total as f64) * 100.0,
             (*total as f64 / stack_total as f64) * 100.0,
             truncate_fn(func),
@@ -276,17 +283,21 @@ fn spawn_target(target_exe: &OsString, args: Vec<OsString>) -> Result<Child> {
 
 fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
     std::thread::spawn(move || -> Result<()> {
-        let mut i = 0;
-        const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        std::io::stdout().flush()?;
+        const SPINNER: &[char] = &[
+            '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '◐', '◓', '◑', '◒', '◴', '◷', '◶',
+            '◵', '◜', '◝', '◞', '◟', '◰', '◳', '◲', '◱', '◢', '◣', '◤', '◥', '▖', '▘', '▝', '▗',
+        ];
 
         print!("\x1b[?25l"); // hide cursor
         std::io::stdout().flush()?;
 
+        let mut i = 0;
         while !stop_flag.load(Ordering::Relaxed) {
             print!("\r{}", SPINNER[i]);
             i = (i + 1) % SPINNER.len();
             std::io::stdout().flush()?;
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(84));
         }
 
         print!("\r\x1b[2K\x1b[?25h"); // erase line and show cursor

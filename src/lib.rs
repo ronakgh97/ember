@@ -598,7 +598,7 @@ impl AggregatedSampleResult {
         target_exe: &str,
         sym: Option<&Symbolizer>,
     ) -> Vec<(String, u64, u64)> {
-        let name_of = |ip: u64| -> String {
+        let func_or_modules_name_of = |ip: u64| -> String {
             if ip >= 0xFFFF_8000_0000_0000 {
                 return "<kernel>".to_string();
             }
@@ -622,33 +622,57 @@ impl AggregatedSampleResult {
         let mut func_samples =
             FxHashMap::with_capacity_and_hasher(self.stackwalk_map.len(), Default::default());
 
-        for (frames, hits) in &self.stackwalk_map {
+        // visit most frequent stacks first so `order` follows the dominant stacks
+        // cuz hash map iteration order is arbitrary
+        let mut entries: Vec<(&Vec<u64>, &u64)> = self.stackwalk_map.iter().collect();
+        entries.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+
+        // functions in first-seen order, root first within each stack
+        let mut order: Vec<String> = Vec::with_capacity(self.stackwalk_map.len());
+
+        for (frames, hits) in entries {
             if frames.is_empty() {
                 continue;
             }
-            let mut seen: Vec<String> = Vec::with_capacity(frames.len());
-            for (i, ip) in frames.iter().enumerate() {
-                let name = name_of(*ip);
-                // same function can appear twice in one stack (recursion);
-                // count it once per stack
-                if seen.contains(&name) {
+            // resolve once per stack, frames are leaf first as stored
+            let names: Vec<String> = frames
+                .iter()
+                .map(|ip| func_or_modules_name_of(*ip))
+                .collect();
+
+            // collect the unique function names in the order they appear
+            let mut seen: Vec<String> = Vec::with_capacity(names.len());
+            for (i, name) in names.iter().enumerate() {
+                // same function can appear twice in one stack (recursion)
+                if seen.contains(name) {
                     continue;
                 }
                 seen.push(name.clone());
-                let e = func_samples.entry(name).or_insert((0, 0));
-                e.1 += hits; // total: this function is somewhere in the stack
+                let s = func_samples.entry(name.clone()).or_insert((0, 0));
+                s.1 += hits; // total: this function is somewhere in the stack
                 if i == 0 {
-                    e.0 += hits; // self: the sample was inside this function
+                    s.0 += hits; // self: the sample was inside this function
+                }
+            }
+
+            for name in names.iter().rev() {
+                if !order.contains(name) {
+                    order.push(name.clone());
                 }
             }
         }
 
-        let mut samples: Vec<(String, u64, u64)> = func_samples
+        // dbg!(func_samples.len());
+        // dbg!(order.len());
+        order
             .into_iter()
-            .map(|(func, (self_hits, total_hits))| (func, total_hits, self_hits))
-            .collect();
-        samples.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        samples
+            .filter_map(|func| {
+                // filter out functions that are not in the samples
+                func_samples
+                    .remove(&func)
+                    .map(|(self_hits, total_hits)| (func, total_hits, self_hits))
+            })
+            .collect()
     }
 }
 
