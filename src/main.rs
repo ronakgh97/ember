@@ -197,7 +197,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     println!(
         "{}",
         format!(
-            "{:>8}  {:>8}   {:<25}  {:<30}  {:<30}",
+            "{:>8}  {:>8}   {:<25}  {:<40}  {:<30}",
             "samples", "percent%", "module+offset", "function", "file:line"
         )
         .underline()
@@ -216,7 +216,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         // print always the module and offset,
         // and optionally the function name and line number
         println!(
-            "{:>8}  {:>8.2}   {:<25}  {:<30}  {:<30}",
+            "{:>8}  {:>8.2}   {:<25}  {:<40}  {:<30}",
             hits,
             (*hits as f64 / *total_hits as f64) * 100.0,
             format!("{module}+{offset:#x}"),
@@ -287,6 +287,7 @@ fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
         const SPINNER: &[char] = &[
             '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '◐', '◓', '◑', '◒', '◴', '◷', '◶',
             '◵', '◜', '◝', '◞', '◟', '◰', '◳', '◲', '◱', '◢', '◣', '◤', '◥', '▖', '▘', '▝', '▗',
+            '▚', '▞', '▛', '▜', '▙', '▟', '▌', '▐', '▀', '▄', '▀', '▄', '█',
         ];
 
         print!("\x1b[?25l"); // hide cursor
