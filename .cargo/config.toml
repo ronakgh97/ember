@@ -1,6 +1,6 @@
 [build]
 jobs = 24
-target = "x86_64-pc-windows-msvc" # or "x86_64-pc-windows-gnu"
+target = "x86_64-pc-windows-msvc"
 rustflags = [
     "-C", "target-cpu=x86-64",
     "-C", "opt-level=3",
