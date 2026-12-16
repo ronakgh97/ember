@@ -1,6 +1,5 @@
 use anyhow::{Result, anyhow};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 #[allow(unused)]
@@ -386,7 +385,6 @@ pub fn configure_sampling_event(
     Ok(())
 }
 
-#[inline]
 pub fn consume(
     ctx: *mut core::ffi::c_void,
     event_callback: unsafe extern "system" fn(*mut EVENT_RECORD),
@@ -670,71 +668,87 @@ impl Image {
     }
 }
 
-pub struct AggregatedSampleResult {
+pub struct SampleResult {
     pub hits: u64,
     pub bad_hits: u64,
     pub total_hits: u64,
-    pub modules_info: Vec<(String, u64, u64)>, // module, offset, hits
-    pub target_images: Vec<Image>, // images loaded in the target process, for symbolization
-    stackwalk_map: FxHashMap<Vec<u64>, u64>, // stackwalk (leaf order) -> hits map
+    pub target_images: Vec<Image>, // images loaded in the target process (sorted by base addr)
+    pub modules_info: Vec<(String, u64, u64)>, // modules, offset, hits
+    stackwalk_map: FxHashMap<Vec<u64>, u64>, // from SampleCtx, for symbols, flamegraph and etc
 }
 
-impl AggregatedSampleResult {
-    #[inline(always)]
-    fn func_or_module(&self, ip: u64, target_img: &str, sym: Option<&Symbolizer>) -> String {
-        if ip >= 0xFFFF_8000_0000_0000 {
-            return "<kernel>".to_string();
-        }
-        // TODO: sort target_images by base address
-        // and use binary search instead of linear search
-        let Some(img) = self
-            .target_images
-            .iter()
-            .find(|i| ip >= i.base && ip < i.base + i.size)
-        else {
-            return "<unknown>".to_string();
-        };
-        if !img.short_name().eq_ignore_ascii_case(target_img) {
-            return format!("{}+{:#x}", img.short_name(), ip - img.base); // ip > base ofc,
-            // cuz its offset and ip is absolute address
-        }
-        // try to resolve the symbol if possible, otherwise fallback to module+offset
-        sym.and_then(|s| s.lookup(ip).ok())
-            .and_then(|(f, _)| f)
-            .unwrap_or_else(|| format!("{}+{:#x}", img.short_name(), ip - img.base))
-    }
+#[inline(always)]
+fn find_module(ip: u64, target_images: &[Image]) -> Option<(&str, u64)> {
+    let idx = target_images // must be sorted by base address
+        .binary_search_by(|img| {
+            if img.base + img.size <= ip {
+                std::cmp::Ordering::Less
+            } else if img.base > ip {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .ok()?;
 
-    // TODO: add sample_aggregation fn instead of return raw struct (avoid aggregation in main.rs)
+    let modules = target_images.get(idx)?;
+    // find the starting address offset (base < abs address < base + size)
+    Some((modules.short_name(), ip - modules.base))
+}
 
-    pub fn aggregate_stackwalks(
+impl SampleResult {
+    // NOTE: keeping stack_sample aggregation logic lib.rs side,
+    // otherwise, matching same semantics like addr_sample aggregation would
+    // create redundant and worsen maintainability.
+    pub fn aggregate_stacksamples(
         &self,
-        target_exe: &str,
-        sym: Option<&Symbolizer>,
-    ) -> Vec<(String, u64, u64)> {
-        // TODO; return func and module separately
+        target_name: &str,
+        mut sym: Option<&mut Symbolizer>,
         // (func_name/module+offset, total_hits, self_hits)
+    ) -> Vec<(String, u64, u64)> {
+        // find modules and symbolize functions for each instruction pointer in the stack trace
         let mut func_samples =
             FxHashMap::with_capacity_and_hasher(self.stackwalk_map.len(), Default::default());
 
+        // iterate over each unique stack trace and its hit count
         for (frames, hits) in &self.stackwalk_map {
             if frames.is_empty() {
                 continue;
             }
+
             // resolve once per stack, frames are leaf first as stored
-            let names: Vec<String> = frames
-                .iter()
-                .map(|ip| self.func_or_module(*ip, target_exe, sym))
-                .collect();
+            // NOTE: this is not the same as the order of function calls, but it's the order of stack unwinding
+            let mut func_names = Vec::with_capacity(frames.len());
+            for &ip in frames {
+                if ip >= 0xFFFF_8000_0000_0000 {
+                    func_names.push("<kernel>".to_string());
+                    continue;
+                }
+                let Some((module, offset)) = find_module(ip, &self.target_images) else {
+                    func_names.push("<unknown>".to_string());
+                    continue;
+                };
+                let name = if module.eq_ignore_ascii_case(target_name)
+                    && let Some(s) = sym.as_deref_mut()
+                    && let Ok((Some(func), _)) = s.lookup(ip)
+                {
+                    func
+                } else {
+                    format!("{module}+{offset:#x}")
+                };
+                func_names.push(name);
+            }
 
             // collect the unique function names in the order they appear
-            let mut seen: HashSet<String> = HashSet::with_capacity(names.len());
-            for (i, name) in names.iter().enumerate() {
-                // same function can appear twice in one stack (recursion)
+            let mut seen: FxHashSet<String> =
+                FxHashSet::with_capacity_and_hasher(func_names.len(), Default::default());
+            for (i, name) in func_names.iter().enumerate() {
+                // same function can appear twice in one stack in case of recursion
                 if seen.contains(name) {
                     continue;
                 }
                 seen.insert(name.clone());
-                let s = func_samples.entry(name.clone()).or_insert((0, 0));
+                let s: &mut (u64, u64) = func_samples.entry(name.clone()).or_default();
                 s.1 += hits; // total: this function is somewhere in the stack
                 if i == 0 {
                     s.0 += hits; // self: the sample was inside this function
@@ -758,7 +772,7 @@ impl AggregatedSampleResult {
 }
 
 impl SampleCtx {
-    pub fn finalize(self, target_pid: u32) -> Result<AggregatedSampleResult> {
+    pub fn finalize(self, target_pid: u32) -> Result<SampleResult> {
         if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
             return Err(anyhow!("target process did not start or was not detected"));
         }
@@ -767,26 +781,21 @@ impl SampleCtx {
         }
 
         // filter non-target images
-        let target_images: Vec<Image> = self
+        let mut target_images: Vec<Image> = self
             .images
             .into_iter()
             .filter(|img| img.pid == target_pid)
             .collect();
+        target_images.sort_unstable_by_key(|a| a.base);
 
         let mut modules_offsets: FxHashMap<(String, u64), u64> =
             FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
 
-        let module = |ip: u64| -> Option<&Image> {
-            target_images
-                .iter()
-                .find(|img| ip >= img.base && ip < img.base + img.size)
-        };
-
         // find the module and offset for each instruction address,
         // and aggregate hits by module and by site
         for (&ip, &hits) in self.addr_hits_map.iter() {
-            let (module, offset) = match module(ip) {
-                Some(i) => (i.short_name(), ip - i.base), // find the starting address offset
+            let (module, offset) = match find_module(ip, &target_images) {
+                Some((i, offset)) => (i, offset), // find the starting address offset
                 // 0xFFFF_8000_0000_0000 is the kernel base address on x64,
                 // so anything above that is a kernel address
                 None if ip >= 0xFFFF_8000_0000_0000 => ("<kernel>", ip),
@@ -804,28 +813,32 @@ impl SampleCtx {
             .collect();
         modules_info.sort_unstable_by(|a, b| {
             b.2.cmp(&a.2) // hits descending
-                .then_with(|| a.0.cmp(&b.0)) // module ascending
+                .then_with(|| a.0.cmp(&b.0)) // name ascending
                 .then_with(|| a.1.cmp(&b.1)) // offset ascending
         });
 
-        Ok(AggregatedSampleResult {
+        Ok(SampleResult {
             hits: self.hits,
             bad_hits: self.bad_hits,
             total_hits: self.total_hits,
-            modules_info,
             target_images,
+            modules_info,
             stackwalk_map: self.stackwalk_map,
         })
     }
 }
 
 #[repr(C)]
-pub struct Symbolizer(HANDLE);
+pub struct Symbolizer {
+    h: HANDLE,
+    buf: Vec<u64>, // buffer for SYMBOL_INFO struct, must be aligned to 8 bytes
+}
 type SymbolInfo = (Option<String>, Option<(String, u32)>); // function name, (file name, line number)
 impl Symbolizer {
-    pub fn new(target_exe: &str, target_image: &Image) -> Result<Self> {
+    const MAX_SYM_NAME: usize = 8192; // 8KB
+    pub fn new(target_name: &str, target_image: &Image) -> Result<Self> {
         unsafe {
-            let mut target_utf16: Vec<u16> = target_exe.encode_utf16().collect();
+            let mut target_utf16: Vec<u16> = target_name.encode_utf16().collect();
             target_utf16.push(0); // null terminator for C string
             target_utf16.shrink_to_fit();
 
@@ -859,26 +872,26 @@ impl Symbolizer {
                 return Err(anyhow!("failed to SymLoadModuleExW"));
             }
 
-            Ok(Self(h))
+            let buf = vec![
+                0u64;
+                (size_of::<SYMBOL_INFO>() + Self::MAX_SYM_NAME)
+                    .div_ceil(align_of::<SYMBOL_INFO>()) // must be aligned to 8 bytes, for SYMBOL_INFO struct
+            ];
+
+            Ok(Self { h, buf })
         }
     }
     #[inline(always)]
-    pub fn lookup(&self, addr: u64) -> Result<SymbolInfo> {
+    pub fn lookup(&mut self, addr: u64) -> Result<SymbolInfo> {
         let (mut func, mut file_line) = (None, None);
-        const MAX_SYM_NAME: usize = 8192; // 8KB
-        let mut buf = vec![
-            0u64;
-            (size_of::<SYMBOL_INFO>() + MAX_SYM_NAME)
-                .div_ceil(align_of::<SYMBOL_INFO>()) // must be aligned to 8 bytes, for SYMBOL_INFO struct
-        ];
         unsafe {
-            let syms = buf.as_mut_ptr() as *mut SYMBOL_INFO;
+            let syms = self.buf.as_mut_ptr() as *mut SYMBOL_INFO;
             (*syms).SizeOfStruct = size_of::<SYMBOL_INFO>() as u32;
-            (*syms).MaxNameLen = MAX_SYM_NAME as u32;
+            (*syms).MaxNameLen = Self::MAX_SYM_NAME as u32;
             // (*syms).Address = addr;
 
             let mut displ = 0u64;
-            if SymFromAddr(self.0, addr, Some(&mut displ), syms).is_ok() {
+            if SymFromAddr(self.h, addr, Some(&mut displ), syms).is_ok() {
                 func = Some(
                     std::ffi::CStr::from_ptr((*syms).Name.as_ptr().cast())
                         .to_string_lossy()
@@ -892,10 +905,11 @@ impl Symbolizer {
             };
 
             let mut displ_line = 0u32;
-            if SymGetLineFromAddrW64(self.0, addr, &mut displ_line, &mut line).is_ok() {
+            if SymGetLineFromAddrW64(self.h, addr, &mut displ_line, &mut line).is_ok() {
                 file_line = Some((line.FileName.to_string()?, line.LineNumber));
             }
         }
+        self.buf.clear(); // clear the buffer for next lookup
 
         Ok((func, file_line))
     }
@@ -903,7 +917,7 @@ impl Symbolizer {
 impl Drop for Symbolizer {
     fn drop(&mut self) {
         unsafe {
-            let _ = SymCleanup(self.0);
+            let _ = SymCleanup(self.h);
         }
     }
 }
