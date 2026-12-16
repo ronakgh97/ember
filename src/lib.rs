@@ -3,7 +3,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+#[allow(unused)]
+use windows::Win32::Foundation::{CloseHandle, ERROR_WMI_ALREADY_ENABLED, HANDLE, LUID};
 use windows::Win32::Security::*;
 use windows::Win32::System::Diagnostics::Debug::{
     IMAGEHLP_LINEW64, SYM_LOAD_FLAGS, SYMBOL_INFO, SYMOPT_CASE_INSENSITIVE, SYMOPT_DEFERRED_LOADS,
@@ -12,18 +13,18 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
-    EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG,
-    EVENT_TRACE_FLAG_CSWITCH, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_FLAG_SYSTEMCALL, EVENT_TRACE_FLAG_THREAD,
-    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO, ProcessTrace, StartTraceW,
-    TRACE_PROFILE_INTERVAL, TracePmcCounterListInfo, TracePmcEventListInfo,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_CSWITCH,
+    EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_SYSTEMCALL,
+    EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2, OpenTraceW,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO,
+    ProcessTrace, SYSTEM_PROFILE_KW_GENERAL, SYSTEM_PROFILE_KW_PMC_PROFILE, StartTraceW,
+    SystemProfileProviderGuid, TRACE_LEVEL_INFORMATION, TRACE_PROFILE_INTERVAL,
+    TracePmcCounterListInfo, TracePmcEventListInfo, TraceProfileSourceConfigInfo,
     TraceProfileSourceListInfo, TraceQueryInformation, TraceSampledProfileIntervalInfo,
     TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
-#[allow(unused)]
-use windows::Win32::System::Performance::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{GUID, PCWSTR, PWSTR};
 
@@ -103,19 +104,28 @@ pub fn resolve_pmcs(src: &[PmcSource]) -> Result<Vec<PmcSource>> {
     Ok(pmcs)
 }
 
-// event tracing identifiers for process, thread and image events
-const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
-const THREAD: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
-const IMAGE: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
+// IMPORTANT DOCS BEFORE READING THE CODE!!!
+// https://learn.microsoft.com/en-us/windows/win32/etw/system-providers
+// https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ne-evntrace-trace_query_info_class
+// https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties_v2
+// https://gist.github.com/jdu2600/a2b03e4e9cf19282a41ad766388c9856
+// https://gist.github.com/pr8x/3ec386865b1d613366faf23bd7b17221
+// https://geoffchappellmirror.github.io/studies/windows/win32/advapi32/api/etw/logapi/set.htm
+// https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-classic_event_id
+// https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-tracesetinformation
+// https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2
 
+// event tracing identifiers for process, thread, image load, performance counter and stack tracing events
+// https://learn.microsoft.com/en-us/windows/win32/etw/process-v2
+const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
+// https://learn.microsoft.com/en-us/windows/win32/etw/thread-v2
+const THREAD: GUID = GUID::from_u128(0x3d6fa8d1_fe05_11d0_9dda_00c04fd7ba7c);
+// https://learn.microsoft.com/en-us/windows/win32/etw/image-v1
+const IMAGE_LOAD: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
 // https://learn.microsoft.com/en-us/windows/win32/etw/perfinfo
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
-
 // https://learn.microsoft.com/en-us/windows/win32/etw/stackwalk
 const STACK_WALK: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
-
-#[allow(unused)]
-const KERNEL_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 
 const SESSION_NAME: [u16; 18] = const {
     let bytes = b"EMBER_SESSION_123\0";
@@ -135,10 +145,12 @@ pub fn stats_flags() -> EVENT_TRACE_FLAG {
         | EVENT_TRACE_FLAG_SYSTEMCALL
 }
 pub fn sample_flags() -> EVENT_TRACE_FLAG {
-    EVENT_TRACE_FLAG_PROCESS
-        | EVENT_TRACE_FLAG_THREAD
-        | EVENT_TRACE_FLAG_PROFILE
-        | EVENT_TRACE_FLAG_IMAGE_LOAD
+    // https://learn.microsoft.com/en-us/windows/win32/etw/system-providers
+    // https://gist.github.com/pr8x/3ec386865b1d613366faf23bd7b17221
+    // timer sampling uses SYSTEM_PROFILE_KW_GENERAL, i.e. EVENT_TRACE_FLAG_PROFILE (opcode 46)
+    // pmc sampling has to enable differently using SYSTEM_PROFILE_KW_PMC_PROFILE, i.e. PERF_PMC_PROFILE (opcode 47) via EnableTraceEx2
+    // why? it's historical... 😭
+    EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD
 }
 
 pub fn enable_system_profile_privilege() -> Result<()> {
@@ -200,7 +212,6 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     buf
 }
 
-#[inline]
 pub fn start(flags: EVENT_TRACE_FLAG) -> Result<CONTROLTRACE_HANDLE> {
     // remove a leftover session from a crashed run if any
     let session_name = SESSION_NAME;
@@ -231,25 +242,30 @@ pub fn start(flags: EVENT_TRACE_FLAG) -> Result<CONTROLTRACE_HANDLE> {
 pub fn configure_pmc(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
     // attach the PMC counters to cswtich events associated with thread only
     // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-classic_event_id
-    let ev = [CLASSIC_EVENT_ID {
+    let ev = CLASSIC_EVENT_ID {
         EventGuid: THREAD,
-        Type: 36,
+        Type: 36, // cswitch event, opcode 36
         Reserved: [0; 7],
-    }];
+    };
     // put the PMC counter IDs into the session
     // so that the kernel knows which counters to sample
     let ids: Vec<u32> = pmcs.iter().map(|c| c.id).collect();
     // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-tracesetinformation
+    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ne-evntrace-trace_query_info_class
     unsafe {
         TraceSetInformation(
             h,
+            // configures the session with a list of system events for which performance
+            // monitoring counters configured by `TracePmcCounterListInfo` will be collected.
             TracePmcEventListInfo,
-            ev.as_ptr().cast(),
-            (ev.len() * size_of::<CLASSIC_EVENT_ID>()) as u32,
+            (&ev as *const CLASSIC_EVENT_ID).cast(),
+            size_of::<CLASSIC_EVENT_ID>() as u32,
         )
         .ok()?;
         TraceSetInformation(
             h,
+            // configures the session with a list of profiling sources that will be collected
+            // when events configured by `TracePmcEventListInfo` are logged to the session.
             TracePmcCounterListInfo,
             ids.as_ptr().cast(),
             (ids.len() * size_of::<u32>()) as u32,
@@ -261,51 +277,112 @@ pub fn configure_pmc(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
 }
 
 #[inline]
-pub fn configure_interval(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource], per_ms: u32) -> Result<()> {
-    let _ = h;
-    // get timer from available PMCs
-    const TIMER_LABEL: &str = "Timer";
-    let Some(timer) = pmcs.iter().find(|c| c.label == TIMER_LABEL) else {
-        return Err(anyhow!("pmc source '{TIMER_LABEL}' not found"));
+pub fn configure_sampling_event(
+    h: CONTROLTRACE_HANDLE,
+    pmcs: &[PmcSource],
+    event: &str,
+) -> Result<()> {
+    let ev = match event {
+        "timer" => {
+            let label = "Timer";
+            let Some(timer) = pmcs.iter().find(|c| c.label == label) else {
+                return Err(anyhow!("pmc source {label} not found"));
+            };
+            TRACE_PROFILE_INTERVAL {
+                Source: timer.id,
+                // NOTE: setting this to minimum interval, may cause overhead
+                // my Timer's default is 10000, units is 100ns, so 10000 * 100ns = 1ms
+                Interval: 10000.clamp(timer.min_interval, timer.max_interval),
+            }
+        }
+        "cache-miss" => {
+            let label = "LLCMisses";
+            let Some(src) = pmcs.iter().find(|c| c.label == label) else {
+                return Err(anyhow!("pmc source {label} not found"));
+            };
+            TRACE_PROFILE_INTERVAL {
+                Source: src.id,
+                // NOTE: setting this to minimum interval, may cause overhead
+                Interval: src.min_interval,
+            }
+        }
+        "branch-miss" => {
+            let label = "BranchMispredictsRetired";
+            let Some(src) = pmcs.iter().find(|c| c.label == label) else {
+                return Err(anyhow!("pmc source {label} not found"));
+            };
+            TRACE_PROFILE_INTERVAL {
+                Source: src.id,
+                // NOTE: setting this to minimum interval, may cause overhead
+                Interval: src.min_interval,
+            }
+        }
+        _ => unreachable!(),
     };
 
-    let intvl = [TRACE_PROFILE_INTERVAL {
-        Source: timer.id,
-        // my Timer's default is 10000, units is 100ns, so 10000 * 100ns = 1ms
-        Interval: (per_ms * 10000).clamp(timer.min_interval, timer.max_interval),
-    }];
     // this is system-wide settings, so it does not need handle per session
     // https://github.com/microsoft/perfview/blob/main/src/TraceEvent/TraceEventSession.cs
-    unsafe {
-        TraceSetInformation(
-            CONTROLTRACE_HANDLE::default(),
-            TraceSampledProfileIntervalInfo,
-            intvl.as_ptr().cast(),
-            (intvl.len() * size_of::<TRACE_PROFILE_INTERVAL>()) as u32,
-        )
-        .ok()?;
-    }
-    Ok(())
-}
+    // https://github.com/microsoft/perfview/blob/main/src/TraceEvent/TraceEventNativeMethods.cs
 
-#[inline]
-pub fn configure_stackwalk(h: CONTROLTRACE_HANDLE) -> Result<()> {
-    let _ = h;
-    let ev = [CLASSIC_EVENT_ID {
-        EventGuid: PERF_INFO,
-        Type: 46,
-        Reserved: [0; 7],
-    }];
     // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ne-evntrace-trace_query_info_class
     unsafe {
         TraceSetInformation(
+            CONTROLTRACE_HANDLE::default(),
+            // queries the setting for the sampling profile interval for the supplied source.
+            TraceSampledProfileIntervalInfo,
+            (&ev as *const TRACE_PROFILE_INTERVAL).cast(),
+            size_of::<TRACE_PROFILE_INTERVAL>() as u32,
+        )
+        .ok()?;
+
+        TraceSetInformation(
+            CONTROLTRACE_HANDLE::default(),
+            // configures the list of profiling sources that will be collected when the
+            // performance monitoring counter profile event fires. The collected counters will
+            // be emitted as part of the PERF_PMC_PROFILE event.
+            TraceProfileSourceConfigInfo,
+            (&ev.Source as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .ok()?;
+
+        // configure how an ETW event provider logs events to a trace session
+        // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2
+        EnableTraceEx2(
             h,
+            &SystemProfileProviderGuid,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+            TRACE_LEVEL_INFORMATION as u8,
+            if event == "timer" {
+                SYSTEM_PROFILE_KW_GENERAL
+            } else {
+                SYSTEM_PROFILE_KW_PMC_PROFILE
+            },
+            0,
+            0,
+            None,
+        )
+        .ok()?;
+
+        let ev = CLASSIC_EVENT_ID {
+            EventGuid: PERF_INFO,
+            Type: if event == "timer" {
+                46 // sampledprofile
+            } else {
+                47 // pmccounterprofile
+            },
+            Reserved: [0; 7],
+        };
+        TraceSetInformation(
+            h,
+            // query the setting for call stack tracing for kernel events.
             TraceStackTracingInfo,
-            ev.as_ptr().cast(),
-            (ev.len() * size_of::<CLASSIC_EVENT_ID>()) as u32,
+            (&ev as *const CLASSIC_EVENT_ID).cast(),
+            size_of::<CLASSIC_EVENT_ID>() as u32,
         )
         .ok()?;
     }
+
     Ok(())
 }
 
@@ -354,17 +431,26 @@ pub fn consume(
     }
     Ok(worker)
 }
-#[inline]
+
 pub fn stop(h: CONTROLTRACE_HANDLE) -> Result<()> {
     let mut buf = build_event_props(EVENT_TRACE_FLAG(0));
+    let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+
+    // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-controltracew
     unsafe {
         let _ = ControlTraceW(
             h,
             PCWSTR::null(), // name is already in the event_props buf
-            buf.as_mut_ptr().cast(),
+            props,
             EVENT_TRACE_CONTROL_STOP,
         );
     }
+
+    // let p = unsafe { &*props };
+    // dbg!(p.EventsLost);
+    // dbg!(p.LogBuffersLost);
+    // dbg!(p.RealTimeBuffersLost);
+
     Ok(())
 }
 
@@ -589,24 +675,26 @@ pub struct AggregatedSampleResult {
     pub bad_hits: u64,
     pub total_hits: u64,
     pub modules_info: Vec<(String, u64, u64)>, // module, offset, hits
-    pub images: Vec<Image>, // dll or exe images loaded in the target process, for symbolization
+    pub target_images: Vec<Image>, // images loaded in the target process, for symbolization
     stackwalk_map: FxHashMap<Vec<u64>, u64>, // stackwalk (leaf order) -> hits map
 }
 
 impl AggregatedSampleResult {
     #[inline(always)]
-    fn func_or_module(&self, ip: u64, target_exe: &str, sym: Option<&Symbolizer>) -> String {
+    fn func_or_module(&self, ip: u64, target_img: &str, sym: Option<&Symbolizer>) -> String {
         if ip >= 0xFFFF_8000_0000_0000 {
             return "<kernel>".to_string();
         }
+        // TODO: sort target_images by base address
+        // and use binary search instead of linear search
         let Some(img) = self
-            .images
+            .target_images
             .iter()
             .find(|i| ip >= i.base && ip < i.base + i.size)
         else {
             return "<unknown>".to_string();
         };
-        if !img.short_name().eq_ignore_ascii_case(target_exe) {
+        if !img.short_name().eq_ignore_ascii_case(target_img) {
             return format!("{}+{:#x}", img.short_name(), ip - img.base); // ip > base ofc,
             // cuz its offset and ip is absolute address
         }
@@ -616,12 +704,15 @@ impl AggregatedSampleResult {
             .unwrap_or_else(|| format!("{}+{:#x}", img.short_name(), ip - img.base))
     }
 
+    // TODO: add sample_aggregation fn instead of return raw struct (avoid aggregation in main.rs)
+
     pub fn aggregate_stackwalks(
         &self,
         target_exe: &str,
         sym: Option<&Symbolizer>,
     ) -> Vec<(String, u64, u64)> {
-        // (func_name, total_hits, self_hits)
+        // TODO; return func and module separately
+        // (func_name/module+offset, total_hits, self_hits)
         let mut func_samples =
             FxHashMap::with_capacity_and_hasher(self.stackwalk_map.len(), Default::default());
 
@@ -682,12 +773,10 @@ impl SampleCtx {
             .filter(|img| img.pid == target_pid)
             .collect();
 
-        let mut by_site: FxHashMap<(String, u64), u64> =
-            FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
-        let mut by_module: FxHashMap<String, u64> =
+        let mut modules_offsets: FxHashMap<(String, u64), u64> =
             FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
 
-        let module_of = |ip: u64| -> Option<&Image> {
+        let module = |ip: u64| -> Option<&Image> {
             target_images
                 .iter()
                 .find(|img| ip >= img.base && ip < img.base + img.size)
@@ -696,7 +785,7 @@ impl SampleCtx {
         // find the module and offset for each instruction address,
         // and aggregate hits by module and by site
         for (&ip, &hits) in self.addr_hits_map.iter() {
-            let (module, offset) = match module_of(ip) {
+            let (module, offset) = match module(ip) {
                 Some(i) => (i.short_name(), ip - i.base), // find the starting address offset
                 // 0xFFFF_8000_0000_0000 is the kernel base address on x64,
                 // so anything above that is a kernel address
@@ -704,20 +793,27 @@ impl SampleCtx {
                 None => ("<unknown>", ip),
             };
 
-            *by_site.entry((module.to_string(), offset)).or_default() += hits;
-            *by_module.entry(module.to_string()).or_default() += hits;
+            *modules_offsets
+                .entry((module.to_string(), offset))
+                .or_default() += hits;
         }
 
-        let mut sites_info: Vec<(String, u64, u64)> =
-            by_site.into_iter().map(|((m, o), h)| (m, o, h)).collect();
-        sites_info.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        let mut modules_info: Vec<(String, u64, u64)> = modules_offsets
+            .into_iter()
+            .map(|((module, offset), hits)| (module, offset, hits))
+            .collect();
+        modules_info.sort_unstable_by(|a, b| {
+            b.2.cmp(&a.2) // hits descending
+                .then_with(|| a.0.cmp(&b.0)) // module ascending
+                .then_with(|| a.1.cmp(&b.1)) // offset ascending
+        });
 
         Ok(AggregatedSampleResult {
             hits: self.hits,
             bad_hits: self.bad_hits,
             total_hits: self.total_hits,
-            modules_info: sites_info,
-            images: target_images,
+            modules_info,
+            target_images,
             stackwalk_map: self.stackwalk_map,
         })
     }
@@ -746,8 +842,8 @@ impl Symbolizer {
             let h = HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>());
             SymInitializeW(h, PCWSTR::null(), false)?; // false=allowed exited process
 
+            // load target module into the symbolizer
             // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symloadmoduleexw
-            // load address module
             let r = SymLoadModuleExW(
                 h,                               // handle process
                 None,                            // handle module file
@@ -852,8 +948,9 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
             } else {
                 ctx.target_tids.remove(&tid);
             }
-        } else if class == PERF_INFO && opcode == 46 {
-            // sampleprofile payload: instruction pointer at 0, thread id at 8 (x64)
+        } else if class == PERF_INFO && (opcode == 46 || opcode == 47) {
+            // 46: sampledprofile, 47: pmccounterprofile
+            // payload: instruction pointer at 0, thread id at 8, selected pmc counter ID at 12 (x64)
             if (r.UserDataLength as usize) < 12 {
                 ctx.bad_hits += 1;
                 return;
@@ -865,7 +962,7 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
                 *ctx.addr_hits_map.entry(ip).or_default() += 1;
             }
             // https://learn.microsoft.com/en-us/windows/win32/etw/image-load
-        } else if class == IMAGE && opcode == 10 {
+        } else if class == IMAGE_LOAD && opcode == 10 {
             // image load: base@0, size@8, pid@16, utf-16 file name @56 (x64)
             let len = r.UserDataLength as usize;
             if len < 58 {
