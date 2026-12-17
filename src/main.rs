@@ -1,11 +1,13 @@
 use anyhow::{Result, anyhow};
 use colored::Colorize;
+use std::ffi::OsString;
+
 use ember::{
     SampleCtx, SessionDropGuard, StatsCtx, available_pmcs, enable_system_profile_privilege,
     resolve_pmcs,
 };
-use std::ffi::OsString;
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +15,7 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    QueryFullProcessImageNameW,
 };
 use windows::core::PWSTR;
 
@@ -26,33 +28,45 @@ fn main() -> Result<()> {
         .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample' or 'help'"))?;
 
     match subcommand.to_str() {
-        Some("stats") | Some("sample") => {
-            let exe = args
+        Some("stats") => {
+            let target = args
                 .next()
                 .ok_or_else(|| anyhow!("missing target executable"))?;
-
-            let args = args.collect::<Vec<_>>();
-
-            match subcommand.to_str() {
-                Some("stats") => stats(exe, args)?,
-                Some("sample") => sample(exe, args)?,
-                _ => unreachable!(),
+            stats(target, args.collect())?;
+        }
+        Some("sample") => {
+            let flag = args
+                .next()
+                .ok_or_else(|| {
+                    anyhow!("missing sample flags: 'timer' or 'cache-miss' or 'branch-miss'")
+                })?
+                .to_string_lossy()
+                .to_string();
+            if flag != "timer" && flag != "cache-miss" && flag != "branch-miss" {
+                return Err(anyhow!(
+                    "invalid sample flag: must be 'timer' or 'cache-miss' or 'branch-miss'"
+                ));
             }
+
+            let target = args
+                .next()
+                .ok_or_else(|| anyhow!("missing target executable"))?;
+            sample(target, args.collect(), flag.as_str())?
         }
         Some("help") => {
             println!(
                 "{}",
                 "ember is a minimal straightforward profiler for x64 Windows".bold()
             );
-            println!("Usage: ember <mode> <target_exe> [target_args]");
+            println!("Usage: ember <cmd> [flags...] <target-exe> [target-args...]");
             println!("Modes:");
-            println!("  stats  - collect performance counters and system metrics");
-            println!("  sample - collect stack samples and aggregate them");
+            println!("  stats - collect performance counters and system metrics");
+            println!(
+                "  sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss)"
+            );
         }
         _ => {
-            return Err(anyhow!(
-                "invalid subcommand: must be 'stats', 'sample', or 'usage'"
-            ));
+            return Err(anyhow!("invalid subcommand: must be 'stats/sample/help'"));
         }
     }
 
@@ -119,7 +133,7 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     Ok(())
 }
 
-fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
+fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> {
     let flag = Arc::new(AtomicBool::new(false));
     let spinner_handle = start_spinner(Arc::clone(&flag));
 
@@ -129,17 +143,16 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     enable_system_profile_privilege()?;
     let session_h = ember::start(ember::sample_flags())?;
     let _session_g = SessionDropGuard(session_h);
-    ember::configure_stackwalk(session_h)?;
-    ember::configure_interval(session_h, &pmcs, 1)?; // default 1ms interval,
-    // no change needed later fck it
+    ember::configure_sampling_event(session_h, &pmcs, event)?; // all default settings, I think, trust me
+    // no change needed later, so fck it
 
     let consumer = ember::consume(ctx.cast(), ember::on_sample_event)?;
 
     let mut target_process = spawn_target(&target_exe, args)?;
     let target_pid = target_process.id();
     let target_exe_path = unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target_pid)?;
-        let _g = ProcessHandleGuard(h);
+        // don't run destructors on this handle, we don't own it
+        let h = HANDLE(target_process.as_raw_handle() as _);
 
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
@@ -158,21 +171,21 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let result = c.finalize(target_pid)?;
 
     let total_hits = &result.hits; // total hits on target
-    let mods_info = &result.modules_info; // modules, offset, hits
+    let modules_info = &result.modules_info; // modules, offset, hits, (already sorted)
+    let target_images = &result.target_images; // all loaded images in the target process
 
     // find full exe path and name for symbolization
-    let exe_name = std::path::Path::new(&target_exe_path)
+    let target_name = std::path::Path::new(&target_exe_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| anyhow!("failed to get target executable name"))?;
-    let exe_img = result
-        .images
+    let target_image = target_images
         .iter()
-        .find(|i| i.short_name().eq_ignore_ascii_case(&exe_name));
+        .find(|i| i.short_name().eq_ignore_ascii_case(&target_name));
 
-    let sym = exe_img.and_then(|img| {
+    let mut sym = target_image.and_then(|img| {
         ember::Symbolizer::new(&target_exe_path, img)
-            .map_err(|e| eprintln!("unable to find symbols for {exe_name}: {e}"))
+            .map_err(|e| eprintln!("unable to find symbols for {target_name}: {e}"))
             .ok()
     });
     // let sym: Option<ember::Symbolizer> = None;
@@ -193,7 +206,10 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     const LIMIT: usize = 12;
 
-    println!("total samples: {total_hits} (unique: {})", mods_info.len());
+    println!(
+        "total samples: {total_hits} (unique: {})",
+        modules_info.len()
+    );
     println!(
         "{}",
         format!(
@@ -204,10 +220,10 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         .bold()
     );
     // iter through all the samples collected, and resolve symbols if possible
-    for (module, offset, hits) in mods_info.iter().take(LIMIT) {
-        let (func, file_line) = match (&sym, exe_img) {
+    for (module, offset, hits) in modules_info.iter().take(LIMIT) {
+        let (func, file_line) = match (sym.as_mut(), target_image) {
             // if symbolizer is available and the module matches the target exe, try to resolve the symbol
-            (Some(s), Some(img)) if module.eq_ignore_ascii_case(&exe_name) => {
+            (Some(s), Some(img)) if module.eq_ignore_ascii_case(&target_name) => {
                 s.lookup(img.base_addr() + offset).unwrap_or((None, None))
             }
             // fallback to raw sites and modules with offsets
@@ -227,11 +243,11 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         );
     }
 
-    if mods_info.len() > LIMIT {
-        println!("... and {} more samples", mods_info.len() - LIMIT);
+    if modules_info.len() > LIMIT {
+        println!("... and {} more samples", modules_info.len() - LIMIT);
     }
 
-    let funcs = result.aggregate_stackwalks(&exe_name, sym.as_ref());
+    let funcs = &result.aggregate_stacksamples(&target_name, sym.as_mut());
     let stack_total: u64 = funcs.iter().map(|(_, _, self_hits)| *self_hits).sum();
 
     let truncate_fn = |func: &str| -> String {
@@ -250,7 +266,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     println!(
         "{}",
         format!(
-            "{:>8}  {:>8}       {:<30}",
+            "{:>8}  {:>8}   {:<30}",
             "self%", "total%", "function or modules+offset"
         )
         .underline()
@@ -298,7 +314,7 @@ fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
             print!("\r{}", SPINNER[i]);
             i = (i + 1) % SPINNER.len();
             std::io::stdout().flush()?;
-            std::thread::sleep(std::time::Duration::from_millis(84));
+            std::thread::sleep(std::time::Duration::from_millis((84 - i) as u64)); // speed up linearly
         }
 
         print!("\r\x1b[2K\x1b[?25h"); // erase line and show cursor
