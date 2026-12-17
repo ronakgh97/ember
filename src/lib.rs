@@ -301,8 +301,7 @@ pub fn configure_sampling_event(
             };
             TRACE_PROFILE_INTERVAL {
                 Source: src.id,
-                // NOTE: setting this to minimum interval, may cause overhead
-                Interval: src.min_interval,
+                Interval: 10000.clamp(src.min_interval, src.max_interval),
             }
         }
         "branch-miss" => {
@@ -312,11 +311,10 @@ pub fn configure_sampling_event(
             };
             TRACE_PROFILE_INTERVAL {
                 Source: src.id,
-                // NOTE: setting this to minimum interval, may cause overhead
-                Interval: src.min_interval,
+                Interval: 10000.clamp(src.min_interval, src.max_interval),
             }
         }
-        _ => unreachable!(),
+        _ => unimplemented!(),
     };
 
     // this is system-wide settings, so it does not need handle per session
@@ -635,9 +633,9 @@ impl Default for SampleCtx {
             hits: 0,
             bad_hits: 0,
             total_hits: 0,
-            images: Vec::with_capacity(1024),
-            addr_hits_map: FxHashMap::with_capacity_and_hasher(2048, Default::default()),
-            stackwalk_map: FxHashMap::with_capacity_and_hasher(768, Default::default()),
+            images: Vec::with_capacity(11648),
+            addr_hits_map: FxHashMap::with_capacity_and_hasher(11648, Default::default()),
+            stackwalk_map: FxHashMap::with_capacity_and_hasher(11648, Default::default()),
         }
     }
 }
@@ -707,47 +705,41 @@ impl SampleResult {
         // (func_name/module+offset, total_hits, self_hits)
     ) -> Vec<(String, u64, u64)> {
         // find modules and symbolize functions for each instruction pointer in the stack trace
-        let mut func_samples =
+        let mut func_samples: FxHashMap<String, (u64, u64)> =
             FxHashMap::with_capacity_and_hasher(self.stackwalk_map.len(), Default::default());
+        // collect the unique function names in the order they appear
+        let mut func_dedup: FxHashSet<String> =
+            FxHashSet::with_capacity_and_hasher(self.stackwalk_map.len(), Default::default());
 
         // iterate over each unique stack trace and its hit count
         for (frames, hits) in &self.stackwalk_map {
             if frames.is_empty() {
                 continue;
             }
+            func_dedup.clear();
 
             // resolve once per stack, frames are leaf first as stored
-            // NOTE: this is not the same as the order of function calls, but it's the order of stack unwinding
-            let mut func_names = Vec::with_capacity(frames.len());
-            for &ip in frames {
-                if ip >= 0xFFFF_8000_0000_0000 {
-                    func_names.push("<kernel>".to_string());
-                    continue;
-                }
-                let Some((module, offset)) = find_module(ip, &self.target_images) else {
-                    func_names.push("<unknown>".to_string());
-                    continue;
-                };
-                let name = if module.eq_ignore_ascii_case(target_name)
-                    && let Some(s) = sym.as_deref_mut()
-                    && let Ok((Some(func), _)) = s.lookup(ip)
-                {
-                    func
+            // NOTE: this is not the same as the order of function calls,
+            // but it's the order of stack unwinding
+            for (i, &ip) in frames.iter().enumerate() {
+                let name = if ip >= 0xFFFF_8000_0000_0000 {
+                    "<kernel>".to_string()
+                } else if let Some((module, offset)) = find_module(ip, &self.target_images) {
+                    if module.eq_ignore_ascii_case(target_name)
+                        && let Some(s) = sym.as_deref_mut()
+                        && let Ok((Some(func), _)) = s.lookup(ip)
+                    {
+                        func
+                    } else {
+                        format!("{module}+{offset:#x}")
+                    }
                 } else {
-                    format!("{module}+{offset:#x}")
+                    "<unknown>".to_string()
                 };
-                func_names.push(name);
-            }
-
-            // collect the unique function names in the order they appear
-            let mut seen: FxHashSet<String> =
-                FxHashSet::with_capacity_and_hasher(func_names.len(), Default::default());
-            for (i, name) in func_names.iter().enumerate() {
                 // same function can appear twice in one stack in case of recursion
-                if seen.contains(name) {
+                if !func_dedup.insert(name.clone()) {
                     continue;
                 }
-                seen.insert(name.clone());
                 let s: &mut (u64, u64) = func_samples.entry(name.clone()).or_default();
                 s.1 += hits; // total: this function is somewhere in the stack
                 if i == 0 {
