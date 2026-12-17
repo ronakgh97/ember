@@ -1,7 +1,9 @@
 use anyhow::{Result, anyhow};
 use colored::Colorize;
+use comfy_table::{Attribute, Cell, CellAlignment, ContentArrangement, Table};
 use std::ffi::OsString;
 
+use comfy_table::presets::NOTHING;
 use ember::{
     SampleCtx, SessionDropGuard, StatsCtx, available_pmcs, enable_system_profile_privilege,
     resolve_pmcs,
@@ -206,19 +208,39 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
 
     const LIMIT: usize = 12;
 
-    println!(
-        "total samples: {total_hits} (unique: {})",
-        modules_info.len()
-    );
-    println!(
-        "{}",
-        format!(
-            "{:>8}  {:>8}   {:<25}  {:<40}  {:<30}",
-            "samples", "percent%", "module+offset", "function", "file:line"
-        )
-        .underline()
-        .bold()
-    );
+    let header_cell = |text: &str, align: CellAlignment| {
+        Cell::new(text)
+            .add_attribute(Attribute::Bold)
+            .set_alignment(align)
+    };
+
+    let truncate_fn = |func: &str| -> String {
+        if func.len() > 30 {
+            let mut s = func.to_string();
+            s.truncate(27);
+            s.push_str("...");
+            s
+        } else {
+            func.to_string()
+        }
+    };
+
+    let build_table = |header: Vec<Cell>| -> Table {
+        let mut table = Table::new();
+        table
+            .load_style(NOTHING)
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .set_header(header);
+        table
+    };
+
+    let mut table = build_table(vec![
+        header_cell("samples", CellAlignment::Right),
+        header_cell("samples%", CellAlignment::Right),
+        header_cell("function or module+offset", CellAlignment::Left),
+        header_cell("file:line", CellAlignment::Left),
+    ]);
+
     // iter through all the samples collected, and resolve symbols if possible
     for (module, offset, hits) in modules_info.iter().take(LIMIT) {
         let (func, file_line) = match (sym.as_mut(), target_image) {
@@ -229,20 +251,32 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
             // fallback to raw sites and modules with offsets
             _ => (None, None),
         };
-        // print always the module and offset,
-        // and optionally the function name and line number
-        println!(
-            "{:>8}  {:>8.2}   {:<25}  {:<40}  {:<30}",
-            hits,
-            (*hits as f64 / *total_hits as f64) * 100.0,
-            format!("{module}+{offset:#x}"),
-            func.unwrap_or("<unavailable>".to_string()),
-            file_line
-                .map(|(file, line)| format!("{}:{}", short_path(&file), line))
-                .unwrap_or("<unavailable>".to_string())
-        );
+        // prefer the resolved function name,
+        // fallback to module+offset, and optionally the line number
+        table.add_row(vec![
+            Cell::new(hits).set_alignment(CellAlignment::Right),
+            Cell::new(format!(
+                "{:.2}",
+                (*hits as f64 / *total_hits as f64) * 100.0
+            ))
+            .set_alignment(CellAlignment::Right),
+            Cell::new(
+                func.map(|f| truncate_fn(&f))
+                    .unwrap_or_else(|| format!("{module}+{offset:#x}")),
+            ),
+            Cell::new(
+                file_line
+                    .map(|(file, line)| format!("{}:{}", short_path(&file), line))
+                    .unwrap_or_else(|| "<unavailable>".to_string()),
+            ),
+        ]);
     }
 
+    println!(
+        "total samples: {total_hits} (unique: {})",
+        modules_info.len()
+    );
+    println!("{table}");
     if modules_info.len() > LIMIT {
         println!("... and {} more samples", modules_info.len() - LIMIT);
     }
@@ -250,37 +284,31 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
     let funcs = &result.aggregate_stacksamples(&target_name, sym.as_mut());
     let stack_total: u64 = funcs.iter().map(|(_, _, self_hits)| *self_hits).sum();
 
-    let truncate_fn = |func: &str| -> String {
-        if func.len() > 60 {
-            let mut s = func.to_string();
-            s.truncate(57);
-            s.push_str("...");
-            s
-        } else {
-            func.to_string()
-        }
-    };
+    let mut table = build_table(vec![
+        header_cell("self %", CellAlignment::Right),
+        header_cell("total %", CellAlignment::Right),
+        header_cell("function or module+offset", CellAlignment::Left),
+    ]);
+
+    for (func, total, self_hits) in funcs.iter().take(LIMIT) {
+        table.add_row(vec![
+            Cell::new(format!(
+                "{:.2}",
+                (*self_hits as f64 / stack_total as f64) * 100.0
+            ))
+            .set_alignment(CellAlignment::Right),
+            Cell::new(format!(
+                "{:.2}",
+                (*total as f64 / stack_total as f64) * 100.0
+            ))
+            .set_alignment(CellAlignment::Right),
+            Cell::new(truncate_fn(func)),
+        ]);
+    }
 
     println!();
     println!("stack samples: {stack_total} (unique: {})", funcs.len());
-    println!(
-        "{}",
-        format!(
-            "{:>8}  {:>8}   {:<30}",
-            "self%", "total%", "function or modules+offset"
-        )
-        .underline()
-        .bold()
-    );
-    for (func, total, self_hits) in funcs.iter().take(LIMIT) {
-        println!(
-            "{:>8.2}  {:>8.2}   {:<30}",
-            (*self_hits as f64 / stack_total as f64) * 100.0,
-            (*total as f64 / stack_total as f64) * 100.0,
-            truncate_fn(func),
-        );
-    }
-
+    println!("{table}");
     if funcs.len() > LIMIT {
         println!("... and {} more samples", funcs.len() - LIMIT);
     }
@@ -303,7 +331,7 @@ fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
         const SPINNER: &[char] = &[
             '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '◐', '◓', '◑', '◒', '◴', '◷', '◶',
             '◵', '◜', '◝', '◞', '◟', '◰', '◳', '◲', '◱', '◢', '◣', '◤', '◥', '▖', '▘', '▝', '▗',
-            '▚', '▞', '▛', '▜', '▙', '▟', '▌', '▐', '▀', '▄', '▀', '▄', '█',
+            '▚', '▞', '▛', '▜', '▙', '▟', '▌', '▐', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█',
         ];
 
         print!("\x1b[?25l"); // hide cursor
@@ -314,7 +342,7 @@ fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
             print!("\r{}", SPINNER[i]);
             i = (i + 1) % SPINNER.len();
             std::io::stdout().flush()?;
-            std::thread::sleep(std::time::Duration::from_millis((84 - i) as u64)); // speed up linearly
+            std::thread::sleep(std::time::Duration::from_millis((86 - i) as u64)); // speed up linearly
         }
 
         print!("\r\x1b[2K\x1b[?25h"); // erase line and show cursor

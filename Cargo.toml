@@ -25,7 +25,7 @@ windows = { version = "0.101.0", features = [
 ] }
 rustc-hash = "2.1.5"
 colored = "3.1.1"
+comfy-table = "8.0.1"
 anyhow = "1.0.105"
-# comfy-table = "8.0.1"
 # bitcode = "0.6.9"
 # plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "ttf"] }
