@@ -12,13 +12,15 @@ Modes:
   stats - collect performance counters and system metrics
   sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss)
 
-> sudo ember stats target\x86_64-pc-windows-msvc\release\examples\gemm.exe       
+sudo ember stats target\x86_64-pc-windows-msvc\release\examples\gemm.exe
 instruction/cycle: 1.99
 branch/instruction: 0.32
-cpus-time: 16.31s (usr: 15.42s, knl: 0.89s)
-syscalls: 526
-llc-miss rate: 11.72%
+llc-miss rate: 12.81%
 branch-miss rate: 0.01%
+cpu-time: 16.52s (usr: 16.36s, knl: 0.16s)
+syscalls: 523
+context switches: 16350
+thread migrations: 4295
 
 > sudo ember sample timer target\x86_64-pc-windows-msvc\release\examples\gemm.exe
 total samples: 77004 (unique: 872)

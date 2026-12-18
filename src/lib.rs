@@ -113,6 +113,7 @@ pub fn resolve_pmcs(src: &[PmcSource]) -> Result<Vec<PmcSource>> {
 // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-classic_event_id
 // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-tracesetinformation
 // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2
+// https://www.geoffchappell.com/studies/windows/km/index.htm?ta=10&tx=130,184;162
 
 // event tracing identifiers for process, thread, image load, performance counter and stack tracing events
 // https://learn.microsoft.com/en-us/windows/win32/etw/process-v2
@@ -125,10 +126,13 @@ const IMAGE_LOAD: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518)
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 // https://learn.microsoft.com/en-us/windows/win32/etw/stackwalk
 const STACK_WALK: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
+#[allow(unused)]
+// https://www.geoffchappell.com/studies/windows/km/ntoskrnl/inc/api/ntwmi/wmi_trace_packet/hookid.htm
+const HEAP: GUID = GUID::from_u128(0x222962AB_6180_4B88_A825_346B75F2A24A);
 
-const SESSION_NAME: [u16; 18] = const {
-    let bytes = b"EMBER_SESSION_123\0";
-    let mut utf16 = [0u16; 18];
+const SESSION_NAME: [u16; 20] = const {
+    let bytes = b"EMBER_SESSION_12345\0";
+    let mut utf16 = [0u16; 20];
     let mut i = 0;
     while i < 18 {
         utf16[i] = bytes[i] as u16;
@@ -201,8 +205,8 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1; // QPC clock resolution
     props.BufferSize = 512; // in KB
-    props.MinimumBuffers = 96;
-    props.MaximumBuffers = 256;
+    props.MinimumBuffers = 108;
+    props.MaximumBuffers = 264;
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
     props.EnableFlags = flags;
     props.LogFileNameOffset = event_struct_size as u32;
@@ -466,8 +470,11 @@ pub struct StatsCtx {
     target_tids: FxHashSet<u32>, // tids of threads belonging/contributing to the process launched
     prev_reading: FxHashMap<u16, Vec<u64>>, // per CPU counter readings from the last context switch, per PMC
     total_readings: Vec<u64>,               // total readings to our process, per PMC
-    syscall_count: u64,
-    current_tid_by_cpu: FxHashMap<u16, u32>,
+    syscalls: u64,
+    current_tid_by_cpu: FxHashMap<u16, u32>, // track which thread is currently running on each CPU
+    cswitches: u64,
+    tmigrations: u64,
+    last_cpu_by_tid: FxHashMap<u32, u16>, // track which CPU each thread was last seen on
 }
 
 impl Default for StatsCtx {
@@ -480,14 +487,29 @@ impl Default for StatsCtx {
             target_tids: FxHashSet::with_capacity_and_hasher(n, Default::default()),
             prev_reading: FxHashMap::with_capacity_and_hasher(n, Default::default()),
             total_readings: vec![0u64; PMCS_LABEL.len()],
-            syscall_count: 0,
+            syscalls: 0,
             current_tid_by_cpu: FxHashMap::with_capacity_and_hasher(n, Default::default()),
+            cswitches: 0,
+            tmigrations: 0,
+            last_cpu_by_tid: FxHashMap::with_capacity_and_hasher(n, Default::default()),
         }
     }
 }
 
+pub struct StatsResult {
+    pub cycles: u64,
+    pub instructions: u64,
+    pub llc_refs: u64,
+    pub llc_misses: u64,
+    pub branch_instructions: u64,
+    pub branch_mispredicts: u64,
+    pub syscalls: u64,
+    pub cswitches: u64,
+    pub tmigrations: u64,
+}
+
 impl StatsCtx {
-    pub fn finalize(self, target_pid: u32) -> Result<Vec<(String, u64)>> {
+    pub fn finalize(self, target_pid: u32) -> Result<StatsResult> {
         if self.target_pid.is_none() || self.target_pid != Some(target_pid) {
             return Err(anyhow!("target process did not start or was not detected"));
         }
@@ -498,15 +520,17 @@ impl StatsCtx {
         // dbg!(state.target_tids.len());
         // dbg!(state.prev_reading.len());
 
-        Ok(PMCS_LABEL
-            .iter() // order of PMCs is preserved from the order in which they were requested
-            .enumerate()
-            .map(|(i, c)| (c.to_string(), self.total_readings[i]))
-            .chain(std::iter::once((
-                "SystemCalls".to_string(),
-                self.syscall_count,
-            )))
-            .collect())
+        Ok(StatsResult {
+            cycles: self.total_readings[0],
+            instructions: self.total_readings[1],
+            llc_refs: self.total_readings[2],
+            llc_misses: self.total_readings[3],
+            branch_instructions: self.total_readings[4],
+            branch_mispredicts: self.total_readings[5],
+            syscalls: self.syscalls,
+            cswitches: self.cswitches,
+            tmigrations: self.tmigrations,
+        })
     }
 }
 
@@ -559,6 +583,19 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
             // track which thread is now running on this CPU
             ctx.current_tid_by_cpu.insert(cpu, incoming_tid);
 
+            // count cswitches involving target threads
+            if ctx.target_tids.contains(&incoming_tid) || ctx.target_tids.contains(&outgoing_tid) {
+                ctx.cswitches += 1;
+            }
+
+            // target thread landed on a different CPU than last time
+            if ctx.target_tids.contains(&incoming_tid)
+                && let Some(prev_cpu) = ctx.last_cpu_by_tid.insert(incoming_tid, cpu)
+                && prev_cpu != cpu
+            {
+                ctx.tmigrations += 1;
+            }
+
             for i in 0..r.ExtendedDataCount as usize {
                 let item = &*r.ExtendedData.add(i);
                 if item.ExtType as u32 != EVENT_HEADER_EXT_TYPE_PMC_COUNTERS {
@@ -602,7 +639,7 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
             if let Some(tid) = ctx.current_tid_by_cpu.get(&cpu)
                 && ctx.target_tids.contains(tid)
             {
-                ctx.syscall_count += 1;
+                ctx.syscalls += 1;
             }
         }
     }

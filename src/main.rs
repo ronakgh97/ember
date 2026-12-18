@@ -103,34 +103,39 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let c = unsafe { Box::from_raw(ctx) };
     let stats = c.finalize(target_pid)?;
 
-    let cycles = stats[0].1;
-    let instructions = stats[1].1;
-    let llc_ref = stats[2].1;
-    let llc_miss = stats[3].1;
-    let branch_instructions = stats[4].1;
-    let branch_misses = stats[5].1;
-    let syscalls = stats[6].1;
+    let cycles = stats.cycles;
+    let instructions = stats.instructions;
+    let llc_refs = stats.llc_refs;
+    let llc_misses = stats.llc_misses;
+    let branch_instructions = stats.branch_instructions;
+    let branch_misses = stats.branch_mispredicts;
 
     let ipc = instructions as f64 / cycles as f64;
     let bpi = branch_instructions as f64 / instructions as f64;
 
-    let llc_miss_rate = llc_miss as f64 / llc_ref as f64 * 100.0;
+    let llc_miss_rate = llc_misses as f64 / llc_refs as f64 * 100.0;
     let branch_miss_rate = branch_misses as f64 / branch_instructions as f64 * 100.0;
 
+    let syscalls = stats.syscalls;
     let (usr_secs, knl_secs) = get_process_times(target_h)?;
     let cpu_secs = usr_secs + knl_secs;
+
+    let cswitches = stats.cswitches;
+    let tmigrations = stats.tmigrations;
 
     flag.store(true, Ordering::Relaxed); // stop spinner
     let _ = spinner_handle.join();
 
     println!("instruction/cycle: {ipc:.2}");
     println!("branch/instruction: {bpi:.2}");
-
-    println!("cpus-time: {cpu_secs:.2}s (usr: {usr_secs:.2}s, knl: {knl_secs:.2}s)");
-    println!("syscalls: {syscalls}");
-
     println!("llc-miss rate: {llc_miss_rate:.2}%");
     println!("branch-miss rate: {branch_miss_rate:.2}%");
+
+    println!("cpu-time: {cpu_secs:.2}s (usr: {usr_secs:.2}s, knl: {knl_secs:.2}s)");
+    println!("syscalls: {syscalls}");
+
+    println!("context switches: {cswitches}");
+    println!("thread migrations: {tmigrations}");
 
     Ok(())
 }
