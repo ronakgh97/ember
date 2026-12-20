@@ -14,16 +14,17 @@ use windows::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD,
     EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_CSWITCH,
-    EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_SYSTEMCALL,
-    EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROFILE_SOURCE_INFO,
-    ProcessTrace, SYSTEM_PROFILE_KW_GENERAL, SYSTEM_PROFILE_KW_PMC_PROFILE, StartTraceW,
-    SystemProfileProviderGuid, TRACE_LEVEL_INFORMATION, TRACE_PROFILE_INTERVAL,
+    EVENT_TRACE_FLAG_DISPATCHER, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS,
+    EVENT_TRACE_FLAG_SYSTEMCALL, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
+    EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+    PROFILE_SOURCE_INFO, ProcessTrace, SYSTEM_PROFILE_KW_GENERAL, SYSTEM_PROFILE_KW_PMC_PROFILE,
+    StartTraceW, SystemProfileProviderGuid, TRACE_LEVEL_INFORMATION, TRACE_PROFILE_INTERVAL,
     TracePmcCounterListInfo, TracePmcEventListInfo, TraceProfileSourceConfigInfo,
     TraceProfileSourceListInfo, TraceQueryInformation, TraceSampledProfileIntervalInfo,
     TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{GUID, PCWSTR, PWSTR};
 
@@ -147,6 +148,14 @@ pub fn stats_flags() -> EVENT_TRACE_FLAG {
         | EVENT_TRACE_FLAG_CSWITCH
         | EVENT_TRACE_FLAG_SYSTEMCALL
 }
+
+pub fn thread_flags() -> EVENT_TRACE_FLAG {
+    EVENT_TRACE_FLAG_PROCESS
+        | EVENT_TRACE_FLAG_THREAD
+        | EVENT_TRACE_FLAG_CSWITCH
+        | EVENT_TRACE_FLAG_DISPATCHER
+}
+
 pub fn sample_flags() -> EVENT_TRACE_FLAG {
     // https://learn.microsoft.com/en-us/windows/win32/etw/system-providers
     // https://gist.github.com/pr8x/3ec386865b1d613366faf23bd7b17221
@@ -203,7 +212,7 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     let props = unsafe { &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
     props.Wnode.BufferSize = event_props_size as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    props.Wnode.ClientContext = 1; // QPC clock resolution
+    props.Wnode.ClientContext = 1; // QPC clock resolution (later used for timestamps)
     props.BufferSize = 512; // in KB
     props.MinimumBuffers = 108;
     props.MaximumBuffers = 264;
@@ -495,7 +504,8 @@ impl Default for StatsCtx {
         }
     }
 }
-
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct StatsResult {
     pub cycles: u64,
     pub instructions: u64,
@@ -647,6 +657,432 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
 
 #[repr(C)]
 #[derive(Debug, Clone)]
+pub struct ThreadCtx {
+    target_pid: Option<u32>,
+    target_tids: FxHashSet<u32>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    event_records: Vec<ThreadEvent>,
+    ready_events: u64,
+}
+
+impl Default for ThreadCtx {
+    fn default() -> Self {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .expect("failed to get number of CPUs");
+        Self {
+            target_pid: None,
+            target_tids: FxHashSet::with_capacity_and_hasher(n, Default::default()),
+            start_ts: None,
+            end_ts: None,
+            event_records: Vec::with_capacity(11648),
+            ready_events: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[rustfmt::skip]
+enum ThreadEvent {
+    // thread started
+    Start { ts: i64, tid: u32, addr: u64 },
+    // thread ended
+    End { ts: i64, tid: u32 },
+    // tid was made runnable (woken up i.e. made runnable and is waiting for CPU)
+    Ready { ts: i64, tid: u32 },
+    // tid old stopped running on cpu and new tid started running there
+    // new_target/old_target frozen at capture time
+    Switch { ts: i64, cpu: u16, new: u32, old: u32, old_state: u8, old_reason: u8, new_target: bool, old_target: bool },
+}
+
+impl ThreadEvent {
+    #[inline]
+    fn timestamp(&self) -> i64 {
+        match self {
+            ThreadEvent::Ready { ts, .. }
+            | ThreadEvent::Switch { ts, .. }
+            | ThreadEvent::Start { ts, .. }
+            | ThreadEvent::End { ts, .. } => *ts,
+        }
+    }
+}
+
+// https://ntdoc.m417z.com/kwait_reason
+#[rustfmt::skip]
+const WAIT_REASONS: [&str; 44] = [
+    "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution", "Suspended",
+    "UserRequest", "WrExecutive", "WrFreePage", "WrPageIn", "WrPoolAllocation",
+    "WrDelayExecution", "WrSuspended", "WrUserRequest", "WrEventPair", "WrQueue",
+    "WrLpcReceive", "WrLpcReply", "WrVirtualMemory", "WrPageOut", "WrRendezvous",
+    "WrKeyedEvent", "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack",
+    "WrKernel", "WrResource", "WrPushLock", "WrMutex", "WrQuantumEnd", "WrDispatchInt",
+    "WrPreempted", "WrYieldExecution", "WrFastMutex", "WrGuardedMutex", "WrRundown",
+    "WrAlertByThreadId", "WrDeferredPreempt", "WrPhysicalFault", "WrIoRing",
+    "WrMdlCache", "WrRcu", "MaximumWaitReason"
+];
+#[inline]
+pub fn reason_name(i: usize) -> String {
+    match WAIT_REASONS.get(i) {
+        Some(name) => name.to_string(),
+        None => format!("Unknown({i})"),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadStats {
+    pub tid: u32,
+    pub born: i64, // thread start timestamp (first seen event if start was missed)
+    pub kill: i64, // thread end timestamp (process end if end was missed)
+    pub start_addr: u64, // addr where the thread started executing
+    pub on_cpu_for: i64, // total time spent running on CPU
+    pub ready: i64, // total time spent in ready state (woken up but not scheduled yet)
+    pub wait_reasons: [i64; WAIT_REASONS.len()], // total time spent waiting for each reason with idx slot
+    pub switch_ins: u64, // number of times the thread was scheduled to run on CPU
+    pub migrations: u64, // number of times the thread run on different CPU than the last time
+    // running current state of the thread
+    state: ThreadState,
+    state_since: i64,
+    state_reason: u8, // meaningful only when state is Waiting, otherwise ignored
+    last_cpu_run_on: Option<u16>, // last CPU where the thread run on, used for credit time spent on CPU to the right CPU
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[rustfmt::skip]
+// https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.threadstate?view=net-10.0
+enum ThreadState {
+    Initialized = 0, Ready = 1,
+    Running = 2, Standby = 3,
+    Terminated = 4, Waiting = 5,
+    Transition = 6, DeferredReady = 7
+}
+
+impl ThreadState {
+    #[inline]
+    #[rustfmt::skip]
+    fn from_u8(state: u8) -> Option<ThreadState> {
+        match state {
+            0 => Some(ThreadState::Initialized), 1 => Some(ThreadState::Ready),
+            2 => Some(ThreadState::Running), 3 => Some(ThreadState::Standby),
+            4 => Some(ThreadState::Terminated), 5 => Some(ThreadState::Waiting),
+            6 => Some(ThreadState::Transition), 7 => Some(ThreadState::DeferredReady),
+            _ => None,
+        }
+    }
+}
+
+impl ThreadStats {
+    #[rustfmt::skip]
+    fn new(tid: u32, born: i64) -> Self {
+        Self { tid, born, kill: born, start_addr: 0, on_cpu_for: 0, ready: 0,
+            wait_reasons: [0; WAIT_REASONS.len()], switch_ins: 0, migrations: 0,
+            state: ThreadState::Initialized, state_since: born, state_reason: 0, last_cpu_run_on: None,
+        }
+    }
+    // for change of state, we need to record the timestamp when the state changed
+    #[inline(always)]
+    fn set_state(&mut self, ts: i64, state: ThreadState) {
+        self.state = state;
+        self.state_since = ts;
+    }
+    // credit the time spent in the previous state to the appropriate counter
+    #[inline(always)]
+    fn consume_state(&mut self, ts: i64, cpu_busy: &mut FxHashMap<u16, i64>) {
+        let delta = ts - self.state_since;
+        match self.state {
+            ThreadState::Initialized => {}
+            ThreadState::Ready => {
+                self.ready += delta;
+            }
+            ThreadState::Running => {
+                self.on_cpu_for += delta;
+                if let Some(c) = self.last_cpu_run_on {
+                    *cpu_busy.entry(c).or_default() += delta;
+                }
+            }
+            ThreadState::Standby => {}
+            ThreadState::Terminated => {}
+            ThreadState::Waiting => {
+                self.wait_reasons[self.state_reason as usize] += delta; // LET IT PANIC, I DON'T GIVE A FUCK
+            }
+            ThreadState::Transition => {}
+            ThreadState::DeferredReady => {}
+        }
+    }
+    #[inline(always)]
+    pub fn waiting(&self) -> i64 {
+        self.wait_reasons.iter().sum()
+    }
+    #[inline(always)]
+    pub fn lifetime(&self) -> i64 {
+        self.kill - self.born
+    }
+    #[inline(always)]
+    pub fn time_unaccounted(&self) -> i64 {
+        self.lifetime() - self.on_cpu_for - self.ready - self.waiting()
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct ThreadResult {
+    pub threads_stats: Vec<ThreadStats>,
+    pub cpu_busy: FxHashMap<u16, i64>, // total time spent running threads on each CPU
+    pub wall_time: i64,
+    pub freq: i64, // QPC frequency, for converting ticks to seconds from QueryPerformanceCounter
+    pub ready_events: u64,
+    pub woke_without_ready: u64,
+    pub inconsistent_events: u64,
+}
+
+impl ThreadCtx {
+    pub fn finalize(mut self, target_pid: u32) -> Result<ThreadResult> {
+        if self.target_pid != Some(target_pid) {
+            return Err(anyhow!("target process did not start or was not detected"));
+        }
+
+        let mut freq = 0i64;
+        unsafe { QueryPerformanceFrequency(&mut freq)? };
+
+        // events arrival order is not guaranteed, so we need to sort them by timestamp
+        self.event_records.sort_by_key(|r| r.timestamp());
+        let (start_ts, end_ts) = if let (Some(last), Some(first)) =
+            (self.event_records.last(), self.event_records.first())
+        {
+            let s_ts = first.timestamp();
+            let e_ts = last.timestamp();
+            let starts_ts = self.start_ts.unwrap_or(s_ts);
+            let ends_ts = self.end_ts.map_or(e_ts, |et| et.max(e_ts)); // account for the case where the process ended
+            // before we captured the last event, maybe in case of last thread switching, nothing critically important here
+            (starts_ts, ends_ts)
+        } else {
+            return Err(anyhow!("no thread events were captured"));
+        };
+        let wall_time = end_ts - start_ts;
+
+        // replay & aggregate the events
+        let mut live_threads: FxHashMap<u32, ThreadStats> = FxHashMap::default();
+        let mut finished_threads: Vec<ThreadStats> = Vec::new(); // ended threads, kept separate so a recycled tid starts fresh
+        let mut cpu_busy: FxHashMap<u16, i64> = FxHashMap::default();
+        let (mut woke_without_ready, mut inconsistent_events) = (0u64, 0u64);
+
+        for rec in self.event_records {
+            match rec {
+                ThreadEvent::Start { ts, tid, addr } => {
+                    if let Some(mut prev) = live_threads.remove(&tid) {
+                        // tid reused with no end event captured for the previous thread
+                        prev.consume_state(ts, &mut cpu_busy);
+                        if prev.kill <= prev.born {
+                            prev.kill = ts;
+                        }
+                        finished_threads.push(prev);
+                    }
+                    let mut t = ThreadStats::new(tid, ts); // real born
+                    t.start_addr = addr;
+                    t.set_state(ts, ThreadState::Ready); // created = runnable
+                    live_threads.insert(tid, t);
+                }
+                ThreadEvent::End { ts, tid } => {
+                    if let Some(mut t) = live_threads.remove(&tid) {
+                        t.consume_state(ts, &mut cpu_busy);
+                        t.kill = ts; // real kill
+                        t.set_state(ts, ThreadState::Terminated);
+                        finished_threads.push(t);
+                    }
+                }
+                ThreadEvent::Ready { ts, tid } => {
+                    let t = live_threads
+                        .entry(tid)
+                        .or_insert_with(|| ThreadStats::new(tid, ts));
+                    match t.state {
+                        ThreadState::Waiting => {
+                            t.consume_state(ts, &mut cpu_busy); // the wait ends when it is woken
+                            t.set_state(ts, ThreadState::Ready);
+                        }
+                        ThreadState::Initialized => t.set_state(ts, ThreadState::Ready), // brand-new thread
+                        ThreadState::Ready | ThreadState::Terminated => {} // second ready after a stack swap-in
+                        _ => inconsistent_events += 1, // it is running or something wrong
+                    }
+                }
+                ThreadEvent::Switch {
+                    ts,
+                    cpu,
+                    new,
+                    old,
+                    old_state,
+                    old_reason,
+                    new_target,
+                    old_target,
+                } => {
+                    // the thread that stopped running (the old)
+                    if old_target {
+                        let t = live_threads
+                            .entry(old)
+                            .or_insert_with(|| ThreadStats::new(old, ts));
+                        if t.state != ThreadState::Running {
+                            inconsistent_events += 1; // switched out a thread we never saw switched in
+                        }
+                        t.consume_state(ts, &mut cpu_busy);
+
+                        // handle the old thread's state after it stopped running
+                        match ThreadState::from_u8(old_state) {
+                            Some(ThreadState::Waiting | ThreadState::Transition) => {
+                                t.state_reason = old_reason;
+                                t.set_state(ts, ThreadState::Waiting);
+                            }
+                            // still runnable (preempted or quantum ended ...)
+                            Some(
+                                ThreadState::Ready
+                                | ThreadState::Running
+                                | ThreadState::Standby
+                                | ThreadState::DeferredReady,
+                            ) => t.set_state(ts, ThreadState::Ready),
+                            Some(ThreadState::Terminated) => {
+                                t.kill = ts;
+                                t.set_state(ts, ThreadState::Terminated);
+                            }
+                            Some(ThreadState::Initialized) | None => {
+                                inconsistent_events += 1;
+                                t.set_state(ts, ThreadState::Initialized);
+                            }
+                        }
+                    }
+                    // the thread that started running (the new)
+                    if new_target {
+                        let t = live_threads
+                            .entry(new)
+                            .or_insert_with(|| ThreadStats::new(new, ts));
+                        match t.state {
+                            ThreadState::Waiting => woke_without_ready += 1, // no ReadyThread captured
+                            ThreadState::Running => inconsistent_events += 1, // shouldn't be running
+                            _ => {}
+                        }
+                        t.consume_state(ts, &mut cpu_busy);
+                        t.switch_ins += 1;
+                        if let Some(prev) = t.last_cpu_run_on
+                            && prev != cpu
+                        {
+                            t.migrations += 1;
+                        }
+                        t.last_cpu_run_on = Some(cpu);
+                        t.set_state(ts, ThreadState::Running);
+                    }
+                }
+            }
+        }
+
+        // threads still alive at the end, credit the time since their last event
+        let mut threads_stats: Vec<ThreadStats> =
+            Vec::with_capacity(finished_threads.len() + live_threads.len());
+        threads_stats.extend(finished_threads);
+        for (_, mut t) in live_threads {
+            t.consume_state(end_ts, &mut cpu_busy);
+            if t.state != ThreadState::Terminated {
+                t.kill = end_ts;
+            }
+            threads_stats.push(t);
+        }
+        threads_stats.sort_by(|a, b| b.on_cpu_for.cmp(&a.on_cpu_for).then(a.tid.cmp(&b.tid)));
+
+        Ok(ThreadResult {
+            threads_stats,
+            cpu_busy,
+            wall_time,
+            freq,
+            ready_events: self.ready_events,
+            woke_without_ready,
+            inconsistent_events,
+        })
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "system" fn on_thread_event(rec: *mut EVENT_RECORD) {
+    unsafe {
+        let r = &*rec;
+        let ctx = &mut *(r.UserContext as *mut ThreadCtx);
+        let class = r.EventHeader.ProviderId;
+        let opcode = r.EventHeader.EventDescriptor.Opcode;
+        let ts = r.EventHeader.TimeStamp; // QPC ticks, because ClientContext = 1
+        let len = r.UserDataLength as usize;
+        let data = r.UserData as *const u8;
+        let u32_at = |o: usize| (data.add(o) as *const u32).read_unaligned();
+        let u64_at = |o: usize| (data.add(o) as *const u64).read_unaligned();
+        let u8_at = |o: usize| data.add(o).read();
+
+        // NOTE: kernel sends four events, which are captured
+        // start/end thread: thread was created / terminated (born/kill)
+        // cswitch: at T time on C CPU, thread A stopped running and thread B started running
+        // readythread: at T time, thread A was woken up
+
+        if class == PROCESS && opcode == 1 && len >= 16 {
+            // process start
+            let (pid, parent) = (u32_at(8), u32_at(12));
+            if parent == std::process::id() {
+                ctx.target_pid = Some(pid);
+                ctx.start_ts = Some(ts);
+            }
+        } else if class == PROCESS && opcode == 2 && len >= 16 {
+            // process end
+            if ctx.target_pid == Some(u32_at(8)) {
+                ctx.end_ts = Some(ts);
+            }
+        } else if class == THREAD && opcode == 1 && len >= 56 {
+            // thread start: pid@0, tid@4, Win32StartAddr@48
+            let (pid, tid) = (u32_at(0), u32_at(4));
+            let addr = u64_at(48);
+            if ctx.target_pid == Some(pid) {
+                ctx.target_tids.insert(tid);
+                ctx.event_records.push(ThreadEvent::Start { ts, tid, addr });
+            } else {
+                ctx.target_tids.remove(&tid); // tid recycled by another process
+            }
+        } else if class == THREAD && opcode == 2 && len >= 8 {
+            // thread end: same payload layout as start (pid@0, tid@4)
+            let (pid, tid) = (u32_at(0), u32_at(4));
+            if ctx.target_pid == Some(pid) {
+                ctx.event_records.push(ThreadEvent::End { ts, tid });
+                ctx.target_tids.remove(&tid);
+            }
+        } else if class == THREAD && opcode == 36 && len >= 16 {
+            // CSwitch: new tid @0, old tid @4, old wait reason @12, old state @14
+            let (new, old) = (u32_at(0), u32_at(4));
+            let (old_reason, old_state) = (u8_at(12), u8_at(14));
+            let (new_target, old_target) = (
+                ctx.target_tids.contains(&new),
+                ctx.target_tids.contains(&old),
+            );
+            // check if either the new or old thread is a target thread,
+            // and if so, record the switch event
+            if new_target || old_target {
+                ctx.event_records.push(ThreadEvent::Switch {
+                    ts,
+                    cpu: r.BufferContext.Anonymous.ProcessorIndex,
+                    new,
+                    old,
+                    old_reason,
+                    old_state,
+                    new_target,
+                    old_target,
+                });
+            }
+            // https://learn.microsoft.com/en-ie/windows/win32/etw/readythread
+        } else if class == THREAD && opcode == 50 && len >= 4 {
+            // ReadyThread: the thread being woken up, and is waiting for CPU to run
+            let tid = u32_at(0);
+            if ctx.target_tids.contains(&tid) {
+                ctx.ready_events += 1;
+                ctx.event_records.push(ThreadEvent::Ready { ts, tid });
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
 pub struct SampleCtx {
     target_pid: Option<u32>,
     target_tids: FxHashSet<u32>,
@@ -761,14 +1197,16 @@ impl SampleResult {
             for (i, &ip) in frames.iter().enumerate() {
                 let name = if ip >= 0xFFFF_8000_0000_0000 {
                     "<kernel>".to_string()
-                } else if let Some((module, offset)) = find_module(ip, &self.target_images) {
+                } else if let Some((module, _offset)) = find_module(ip, &self.target_images) {
                     if module.eq_ignore_ascii_case(target_name)
                         && let Some(s) = sym.as_deref_mut()
                         && let Ok((Some(func), _)) = s.lookup(ip)
                     {
                         func
                     } else {
-                        format!("{module}+{offset:#x}")
+                        // format!("{module}+{offset:#x}")
+                        // aggregate by module per, not per module per offset
+                        module.to_string()
                     }
                 } else {
                     "<unknown>".to_string()
@@ -938,7 +1376,6 @@ impl Symbolizer {
                 file_line = Some((line.FileName.to_string()?, line.LineNumber));
             }
         }
-        self.buf.clear(); // clear the buffer for next lookup
 
         Ok((func, file_line))
     }
