@@ -10,7 +10,8 @@ ember is a minimal straightforward profiler for x64 Windows
 Usage: ember <cmd> [flags...] <target-exe> [target-args...]
 Modes:
   stats - collect performance counters and system metrics
-  sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss)
+  thread - collect thread scheduling events and analyze CPU utilization
+  sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss
 
 sudo ember stats target\x86_64-pc-windows-msvc\release\examples\gemm.exe
 instruction/cycle: 1.99

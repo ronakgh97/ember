@@ -5,8 +5,8 @@ use std::ffi::OsString;
 
 use comfy_table::presets::NOTHING;
 use ember::{
-    SampleCtx, SessionDropGuard, StatsCtx, available_pmcs, enable_system_profile_privilege,
-    resolve_pmcs,
+    SampleCtx, SessionDropGuard, StatsCtx, ThreadCtx, available_pmcs,
+    enable_system_profile_privilege, resolve_pmcs,
 };
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
@@ -27,7 +27,7 @@ fn main() -> Result<()> {
 
     let subcommand = args
         .next()
-        .ok_or_else(|| anyhow!("missing mode: 'stats' or 'sample' or 'help'"))?;
+        .ok_or_else(|| anyhow!("missing mode: 'stats/thread/sample/help'"))?;
 
     match subcommand.to_str() {
         Some("stats") => {
@@ -36,17 +36,21 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("missing target executable"))?;
             stats(target, args.collect())?;
         }
+        Some("thread") => {
+            let target = args
+                .next()
+                .ok_or_else(|| anyhow!("missing target executable"))?;
+            thread(target, args.collect())?;
+        }
         Some("sample") => {
             let flag = args
                 .next()
-                .ok_or_else(|| {
-                    anyhow!("missing sample flags: 'timer' or 'cache-miss' or 'branch-miss'")
-                })?
+                .ok_or_else(|| anyhow!("missing sample flags: 'timer/cache-miss/branch-miss'"))?
                 .to_string_lossy()
                 .to_string();
             if flag != "timer" && flag != "cache-miss" && flag != "branch-miss" {
                 return Err(anyhow!(
-                    "invalid sample flag: must be 'timer' or 'cache-miss' or 'branch-miss'"
+                    "invalid sample flag: must be 'timer/cache-miss/branch-miss'"
                 ));
             }
 
@@ -63,6 +67,7 @@ fn main() -> Result<()> {
             println!("Usage: ember <cmd> [flags...] <target-exe> [target-args...]");
             println!("Modes:");
             println!("  stats - collect performance counters and system metrics");
+            println!("  thread - collect thread scheduling events and analyze CPU utilization");
             println!(
                 "  sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss)"
             );
@@ -140,6 +145,89 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     Ok(())
 }
 
+fn thread(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let spinner_handle = start_spinner(Arc::clone(&flag));
+
+    let ctx = Box::into_raw(Box::new(ThreadCtx::default()));
+    enable_system_profile_privilege()?;
+    let session_h = ember::start(ember::thread_flags())?;
+    let _session_g = SessionDropGuard(session_h);
+
+    let consumer = ember::consume(ctx.cast(), ember::on_thread_event)?;
+
+    let mut target_process = spawn_target(&target_exe, args)?;
+    let target_pid = target_process.id();
+    let target_h = open_process(target_pid)?;
+    let _process_guard = ProcessHandleGuard(target_h);
+    target_process.wait()?;
+
+    ember::stop(session_h)?;
+    consumer
+        .join()
+        .map_err(|e| anyhow!("failed to join consumer thread: {:?}", e))?;
+
+    let c = unsafe { Box::from_raw(ctx) };
+    let stats = c.finalize(target_pid)?;
+
+    let cpu_busy = stats.cpu_busy; // cpu -> busy time in ticks
+
+    let system_qc = stats.freq as f64;
+    let clock_time = stats.wall_time as f64 / system_qc; // in seconds
+    let cpu_time = cpu_busy.values().sum::<i64>() as f64 / system_qc;
+    let parallelism = cpu_time / clock_time;
+    let threads = stats.threads_stats;
+
+    flag.store(true, Ordering::Relaxed);
+    let _ = spinner_handle.join();
+
+    let mut table = build_format_table(vec![
+        header_cell("thread id", CellAlignment::Right),
+        header_cell("migrations", CellAlignment::Right),
+        header_cell("cpu time(s)", CellAlignment::Right),
+        header_cell("cpu util%", CellAlignment::Right),
+        header_cell("run time(s)", CellAlignment::Right),
+        header_cell("wait time(s)", CellAlignment::Right),
+        header_cell("longest wait(s)", CellAlignment::Right),
+        header_cell("start address", CellAlignment::Right),
+    ]);
+
+    for t in threads.iter() {
+        let thread_id = t.tid;
+        let on_cpu_for = t.on_cpu_for as f64 / system_qc;
+        let total_waiting = t.waiting() as f64 / system_qc;
+        let wait_list = t.wait_reasons;
+        let avg_runtime = on_cpu_for / t.switch_ins as f64;
+        let cpu_util = on_cpu_for / clock_time * 100.0;
+
+        let (longest_wait, reason) = wait_list
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &time)| time)
+            .map(|(i, &time)| (time as f64 / system_qc, ember::wait_reason(i)))
+            .unwrap_or((0.0, "Unknown".to_string()));
+
+        table.add_row(vec![
+            Cell::new(thread_id).set_alignment(CellAlignment::Right),
+            Cell::new(t.migrations).set_alignment(CellAlignment::Right),
+            Cell::new(format!("{on_cpu_for:.4}")).set_alignment(CellAlignment::Right),
+            Cell::new(format!("{cpu_util:.2}")).set_alignment(CellAlignment::Right),
+            Cell::new(format!("{avg_runtime:.4}")).set_alignment(CellAlignment::Right),
+            Cell::new(format!("{total_waiting:.4}")).set_alignment(CellAlignment::Right),
+            Cell::new(format!("{longest_wait:.4} ({reason})")),
+            Cell::new(format!("{:#x}", t.start_addr)),
+        ]);
+    }
+
+    println!(
+        "clock time: {:.2}s \ncpu time: {:.2}s \nparallelism: {:.2}%",
+        clock_time, cpu_time, parallelism
+    );
+    println!("{table}");
+
+    Ok(())
+}
+
 fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> {
     let flag = Arc::new(AtomicBool::new(false));
     let spinner_handle = start_spinner(Arc::clone(&flag));
@@ -213,33 +301,19 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
 
     const LIMIT: usize = 12;
 
-    let header_cell = |text: &str, align: CellAlignment| {
-        Cell::new(text)
-            .add_attribute(Attribute::Bold)
-            .set_alignment(align)
-    };
-
-    let truncate_fn = |func: &str| -> String {
-        if func.len() > 30 {
-            let mut s = func.to_string();
+    let truncate_str = |str: &str| -> String {
+        if str.len() > 30 {
+            let mut s = str.to_string();
             s.truncate(27);
             s.push_str("...");
+            s.shrink_to_fit();
             s
         } else {
-            func.to_string()
+            str.to_string()
         }
     };
 
-    let build_table = |header: Vec<Cell>| -> Table {
-        let mut table = Table::new();
-        table
-            .load_style(NOTHING)
-            .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(header);
-        table
-    };
-
-    let mut table = build_table(vec![
+    let mut table = build_format_table(vec![
         header_cell("samples", CellAlignment::Right),
         header_cell("samples%", CellAlignment::Right),
         header_cell("function or module+offset", CellAlignment::Left),
@@ -266,7 +340,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
             ))
             .set_alignment(CellAlignment::Right),
             Cell::new(
-                func.map(|f| truncate_fn(&f))
+                func.map(|f| truncate_str(&f))
                     .unwrap_or_else(|| format!("{module}+{offset:#x}")),
             ),
             Cell::new(
@@ -289,7 +363,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
     let funcs = &result.aggregate_stacksamples(&target_name, sym.as_mut());
     let stack_total: u64 = funcs.iter().map(|(_, _, self_hits)| *self_hits).sum();
 
-    let mut table = build_table(vec![
+    let mut table = build_format_table(vec![
         header_cell("self %", CellAlignment::Right),
         header_cell("total %", CellAlignment::Right),
         header_cell("function or module+offset", CellAlignment::Left),
@@ -307,7 +381,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
                 (*total as f64 / stack_total as f64) * 100.0
             ))
             .set_alignment(CellAlignment::Right),
-            Cell::new(truncate_fn(func)),
+            Cell::new(truncate_str(func)),
         ]);
     }
 
@@ -354,6 +428,21 @@ fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
         std::io::stdout().flush()?;
         Ok(())
     })
+}
+
+fn build_format_table(header: Vec<Cell>) -> Table {
+    let mut table = Table::default();
+    table
+        .load_style(NOTHING)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(header);
+    table
+}
+
+fn header_cell(text: &str, align: CellAlignment) -> Cell {
+    Cell::new(text)
+        .add_attribute(Attribute::Bold)
+        .set_alignment(align)
 }
 
 // these are addons, not related to core ETW system

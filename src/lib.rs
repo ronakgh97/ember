@@ -28,7 +28,6 @@ use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{GUID, PCWSTR, PWSTR};
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct PmcSource {
     id: u32,
@@ -195,7 +194,7 @@ pub fn enable_system_profile_privilege() -> Result<()> {
     Ok(())
 }
 
-#[inline]
+#[inline(always)]
 // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties
 pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     let session_name = SESSION_NAME;
@@ -472,7 +471,6 @@ impl Drop for SessionDropGuard {
     }
 }
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct StatsCtx {
     target_pid: Option<u32>,                // pid of the process launched
@@ -655,7 +653,6 @@ pub unsafe extern "system" fn on_stats_event(rec: *mut EVENT_RECORD) {
     }
 }
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct ThreadCtx {
     target_pid: Option<u32>,
@@ -687,13 +684,14 @@ impl Default for ThreadCtx {
 #[rustfmt::skip]
 enum ThreadEvent {
     // thread started
-    Start { ts: i64, tid: u32, addr: u64 },
+    Start { ts: i64, tid: u32, addr: u64 }, // TODO: use start_addr for symbol resolution later (need imageload event also)
     // thread ended
     End { ts: i64, tid: u32 },
     // tid was made runnable (woken up i.e. made runnable and is waiting for CPU)
     Ready { ts: i64, tid: u32 },
     // tid old stopped running on cpu and new tid started running there
-    // new_target/old_target frozen at capture time
+    // new_target/old_target frozen at capture time, and checked again later
+    // to see that event if is relevant to our target process
     Switch { ts: i64, cpu: u16, new: u32, old: u32, old_state: u8, old_reason: u8, new_target: bool, old_target: bool },
 }
 
@@ -707,45 +705,6 @@ impl ThreadEvent {
             | ThreadEvent::End { ts, .. } => *ts,
         }
     }
-}
-
-// https://ntdoc.m417z.com/kwait_reason
-#[rustfmt::skip]
-const WAIT_REASONS: [&str; 44] = [
-    "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution", "Suspended",
-    "UserRequest", "WrExecutive", "WrFreePage", "WrPageIn", "WrPoolAllocation",
-    "WrDelayExecution", "WrSuspended", "WrUserRequest", "WrEventPair", "WrQueue",
-    "WrLpcReceive", "WrLpcReply", "WrVirtualMemory", "WrPageOut", "WrRendezvous",
-    "WrKeyedEvent", "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack",
-    "WrKernel", "WrResource", "WrPushLock", "WrMutex", "WrQuantumEnd", "WrDispatchInt",
-    "WrPreempted", "WrYieldExecution", "WrFastMutex", "WrGuardedMutex", "WrRundown",
-    "WrAlertByThreadId", "WrDeferredPreempt", "WrPhysicalFault", "WrIoRing",
-    "WrMdlCache", "WrRcu", "MaximumWaitReason"
-];
-#[inline]
-pub fn reason_name(i: usize) -> String {
-    match WAIT_REASONS.get(i) {
-        Some(name) => name.to_string(),
-        None => format!("Unknown({i})"),
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ThreadStats {
-    pub tid: u32,
-    pub born: i64, // thread start timestamp (first seen event if start was missed)
-    pub kill: i64, // thread end timestamp (process end if end was missed)
-    pub start_addr: u64, // addr where the thread started executing
-    pub on_cpu_for: i64, // total time spent running on CPU
-    pub ready: i64, // total time spent in ready state (woken up but not scheduled yet)
-    pub wait_reasons: [i64; WAIT_REASONS.len()], // total time spent waiting for each reason with idx slot
-    pub switch_ins: u64, // number of times the thread was scheduled to run on CPU
-    pub migrations: u64, // number of times the thread run on different CPU than the last time
-    // running current state of the thread
-    state: ThreadState,
-    state_since: i64,
-    state_reason: u8, // meaningful only when state is Waiting, otherwise ignored
-    last_cpu_run_on: Option<u16>, // last CPU where the thread run on, used for credit time spent on CPU to the right CPU
 }
 
 #[repr(u8)]
@@ -773,6 +732,46 @@ impl ThreadState {
     }
 }
 
+// https://ntdoc.m417z.com/kwait_reason
+#[rustfmt::skip]
+pub const WAIT_REASONS: [&str; 44] = [
+    "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution", "Suspended",
+    "UserRequest", "WrExecutive", "WrFreePage", "WrPageIn", "WrPoolAllocation",
+    "WrDelayExecution", "WrSuspended", "WrUserRequest", "WrEventPair", "WrQueue",
+    "WrLpcReceive", "WrLpcReply", "WrVirtualMemory", "WrPageOut", "WrRendezvous",
+    "WrKeyedEvent", "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack",
+    "WrKernel", "WrResource", "WrPushLock", "WrMutex", "WrQuantumEnd", "WrDispatchInt",
+    "WrPreempted", "WrYieldExecution", "WrFastMutex", "WrGuardedMutex", "WrRundown",
+    "WrAlertByThreadId", "WrDeferredPreempt", "WrPhysicalFault", "WrIoRing",
+    "WrMdlCache", "WrRcu", "MaximumWaitReason"
+];
+#[inline(always)]
+pub fn wait_reason(idx: usize) -> String {
+    match WAIT_REASONS.get(idx) {
+        Some(name) => name.to_string(),
+        None => format!("Unknown({idx})"),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadStats {
+    pub tid: u32,
+    pub born: i64,       // thread start timestamp (process start if event was missed)
+    pub kill: i64,       // thread end timestamp (process end if event was missed)
+    pub start_addr: u64, // addr where the thread started executing
+    pub on_cpu_for: i64, // total time spent running on CPU
+    pub ready: i64,      // total time spent in ready state (woken up but not scheduled yet)
+    pub wait_reasons: [i64; WAIT_REASONS.len()], // total time spent waiting for each reason with idx slot
+    pub switch_ins: u64, // number of times the thread was scheduled to run on CPU
+    pub migrations: u64, // number of times the thread run on different CPU than the last time
+    // running current state of the thread
+    state: ThreadState,
+    state_since: i64,
+    state_reason: u8, // meaningful only when state is Waiting, otherwise ignored
+    last_cpu_run_on: Option<u16>, // last CPU where the thread run on, used for credit time spent on CPU to the right CPU
+}
+
 impl ThreadStats {
     #[rustfmt::skip]
     fn new(tid: u32, born: i64) -> Self {
@@ -782,13 +781,13 @@ impl ThreadStats {
         }
     }
     // for change of state, we need to record the timestamp when the state changed
-    #[inline(always)]
+    #[inline]
     fn set_state(&mut self, ts: i64, state: ThreadState) {
         self.state = state;
         self.state_since = ts;
     }
     // credit the time spent in the previous state to the appropriate counter
-    #[inline(always)]
+    #[inline]
     fn consume_state(&mut self, ts: i64, cpu_busy: &mut FxHashMap<u16, i64>) {
         let delta = ts - self.state_since;
         match self.state {
@@ -798,6 +797,8 @@ impl ThreadStats {
             }
             ThreadState::Running => {
                 self.on_cpu_for += delta;
+                // credit the time spent on CPU to the right CPU,
+                // if we know which CPU it was
                 if let Some(c) = self.last_cpu_run_on {
                     *cpu_busy.entry(c).or_default() += delta;
                 }
@@ -805,21 +806,20 @@ impl ThreadStats {
             ThreadState::Standby => {}
             ThreadState::Terminated => {}
             ThreadState::Waiting => {
-                self.wait_reasons[self.state_reason as usize] += delta; // LET IT PANIC, I DON'T GIVE A FUCK
+                if let Some(reason) = self.wait_reasons.get_mut(self.state_reason as usize) {
+                    *reason += delta;
+                }
             }
             ThreadState::Transition => {}
             ThreadState::DeferredReady => {}
         }
     }
-    #[inline(always)]
     pub fn waiting(&self) -> i64 {
         self.wait_reasons.iter().sum()
     }
-    #[inline(always)]
     pub fn lifetime(&self) -> i64 {
         self.kill - self.born
     }
-    #[inline(always)]
     pub fn time_unaccounted(&self) -> i64 {
         self.lifetime() - self.on_cpu_for - self.ready - self.waiting()
     }
@@ -828,11 +828,10 @@ impl ThreadStats {
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct ThreadResult {
-    pub threads_stats: Vec<ThreadStats>,
-    pub cpu_busy: FxHashMap<u16, i64>, // total time spent running threads on each CPU
-    pub wall_time: i64,
     pub freq: i64, // QPC frequency, for converting ticks to seconds from QueryPerformanceCounter
-    pub ready_events: u64,
+    pub wall_time: i64,
+    pub cpu_busy: FxHashMap<u16, i64>, // total time spent running threads on each CPU
+    pub threads_stats: Vec<ThreadStats>,
     pub woke_without_ready: u64,
     pub inconsistent_events: u64,
 }
@@ -864,7 +863,7 @@ impl ThreadCtx {
 
         // replay & aggregate the events
         let mut live_threads: FxHashMap<u32, ThreadStats> = FxHashMap::default();
-        let mut finished_threads: Vec<ThreadStats> = Vec::new(); // ended threads, kept separate so a recycled tid starts fresh
+        let mut finished_threads: Vec<ThreadStats> = Vec::default(); // ended threads, kept separate so a recycled tid starts fresh
         let mut cpu_busy: FxHashMap<u16, i64> = FxHashMap::default();
         let (mut woke_without_ready, mut inconsistent_events) = (0u64, 0u64);
 
@@ -986,12 +985,15 @@ impl ThreadCtx {
         }
         threads_stats.sort_by(|a, b| b.on_cpu_for.cmp(&a.on_cpu_for).then(a.tid.cmp(&b.tid)));
 
+        // dbg!(stats.ready_events);
+        // dbg!(stats.inconsistent_events);
+        // dbg!(stats.inconsistent_events);
+
         Ok(ThreadResult {
-            threads_stats,
-            cpu_busy,
-            wall_time,
             freq,
-            ready_events: self.ready_events,
+            wall_time,
+            cpu_busy,
+            threads_stats,
             woke_without_ready,
             inconsistent_events,
         })
