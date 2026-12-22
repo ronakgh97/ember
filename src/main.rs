@@ -188,8 +188,8 @@ fn thread(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
         header_cell("cpu util%", CellAlignment::Right),
         header_cell("run time(s)", CellAlignment::Right),
         header_cell("wait time(s)", CellAlignment::Right),
-        header_cell("longest wait(s)", CellAlignment::Right),
-        header_cell("start address", CellAlignment::Right),
+        header_cell("longest wait(s)", CellAlignment::Center),
+        header_cell("start address", CellAlignment::Center),
     ]);
 
     for t in threads.iter() {

@@ -29,3 +29,7 @@ comfy-table = "8.0.1"
 anyhow = "1.0.105"
 # bitcode = "0.6.9"
 # plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "ttf"] }
+
+[dev-dependencies]
+fastrand = "2.5.0"
+rayon = "1.12.0"

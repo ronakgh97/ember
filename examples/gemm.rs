@@ -1,12 +1,17 @@
+use rayon::prelude::*;
 use std::hint::black_box;
 
 fn main() {
     const M: usize = 1024;
-    const K: usize = 4 * 1024;
+    const K: usize = 8 * 1024;
     const N: usize = 1024;
 
-    let a = vec![0.0f32; M * K];
-    let b = vec![0.0f32; K * N];
+    unsafe {
+        std::env::set_var("RAYON_NUM_THREADS", "8");
+    }
+
+    let a: Vec<f32> = (0..M * K).map(|_| fastrand::f32()).collect();
+    let b: Vec<f32> = (0..K * N).map(|_| fastrand::f32()).collect();
     let mut c = vec![0.0f32; M * N];
 
     black_box(&a);
@@ -17,7 +22,7 @@ fn main() {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[inline(never)]
 fn gemm(
     m: usize,
     n: usize,
@@ -73,19 +78,37 @@ fn gemm_blocked<const TA: bool, const TB: bool>(
     c: &mut [f32],
     ldc: usize,
 ) {
-    for jj in (0..n).step_by(NC) {
-        let j_end = (jj + NC).min(n);
-        for ii in (0..m).step_by(MC) {
-            let i_end = (ii + MC).min(m);
-            for j in (jj..j_end).step_by(NR) {
-                let cols = (j + NR).min(j_end) - j;
-                for i in (ii..i_end).step_by(MR) {
-                    let rows = (i + MR).min(i_end) - i;
-                    micro_kernel_4x4::<TA, TB>(k, alpha, a, lda, b, ldb, c, ldc, i, j, rows, cols);
+    c.par_chunks_mut(NC * ldc)
+        .take(n.div_ceil(NC))
+        .enumerate()
+        .for_each(|(tile, c_tile)| {
+            let jj = tile * NC;
+            let j_end = (jj + NC).min(n);
+
+            for ii in (0..m).step_by(MC) {
+                let i_end = (ii + MC).min(m);
+                for j in (jj..j_end).step_by(NR) {
+                    let cols = (j + NR).min(j_end) - j;
+                    for i in (ii..i_end).step_by(MR) {
+                        let rows = (i + MR).min(i_end) - i;
+                        micro_kernel_4x4::<TA, TB>(
+                            k,
+                            alpha,
+                            a,
+                            lda,
+                            b,
+                            ldb,
+                            c_tile,
+                            ldc,
+                            i,
+                            j - jj,
+                            rows,
+                            cols,
+                        );
+                    }
                 }
             }
-        }
-    }
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
