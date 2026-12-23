@@ -11,7 +11,7 @@ fn main() {
     const N: usize = 16384;
 
     unsafe {
-        std::env::set_var("RAYON_NUM_THREADS", "8");
+        std::env::set_var("RAYON_NUM_THREADS", "6");
     }
 
     let a: Vec<f32> = (0..M * K).map(|_| fastrand::f32()).collect();

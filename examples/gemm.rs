@@ -7,7 +7,7 @@ fn main() {
     const N: usize = 1024;
 
     unsafe {
-        std::env::set_var("RAYON_NUM_THREADS", "8");
+        std::env::set_var("RAYON_NUM_THREADS", "6");
     }
 
     let a: Vec<f32> = (0..M * K).map(|_| fastrand::f32()).collect();
@@ -152,7 +152,7 @@ fn micro_kernel_4x4<const TA: bool, const TB: bool>(
         }
         for (col, acc_col) in acc.iter_mut().enumerate().take(cols) {
             for r in 0..rows {
-                acc_col[r] = av[r].mul_add(bv[col], acc_col[r]);
+                acc_col[r] = av[r].algebraic_mul(bv[col]).algebraic_add(acc_col[r]);
             }
         }
     }
@@ -160,7 +160,7 @@ fn micro_kernel_4x4<const TA: bool, const TB: bool>(
     for (col, acc_col) in acc.iter().enumerate().take(cols) {
         let cbase = (j + col) * ldc + i;
         for r in 0..rows {
-            c[cbase + r] = alpha.mul_add(acc_col[r], c[cbase + r]);
+            c[cbase + r] = alpha.algebraic_mul(acc_col[r]).algebraic_add(c[cbase + r]);
         }
     }
 }

@@ -212,9 +212,9 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     props.Wnode.BufferSize = event_props_size as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1; // QPC clock resolution (later used for timestamps)
-    props.BufferSize = 512; // in KB
-    props.MinimumBuffers = 108;
-    props.MaximumBuffers = 264;
+    props.BufferSize = 768; // in KB
+    props.MinimumBuffers = 96;
+    props.MaximumBuffers = 256;
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
     props.EnableFlags = flags;
     props.LogFileNameOffset = event_struct_size as u32;
