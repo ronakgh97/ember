@@ -10,10 +10,10 @@ use windows::core::PCWSTR;
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct Image {
-    pub pid: u32,
-    pub base: u64,
-    pub size: u64,
-    pub name: String,
+    pub pid: u32,     // process id, the image belongs to
+    pub base: u64,    // base address of the image in memory
+    pub size: u64,    // size of the image in bytes
+    pub name: String, // absolute path of the image file
 }
 impl Image {
     #[inline(always)]
@@ -33,7 +33,7 @@ pub struct Symbolizer {
 }
 type SymbolInfo = (Option<String>, Option<(String, u32)>); // function name, (file name, line number)
 impl Symbolizer {
-    const MAX_SYM_NAME: usize = 8192; // 8KB
+    const MAX_SYM_NAME: usize = 8192 * 2;
     #[inline(always)]
     pub fn new(target_image: &Image) -> Result<Self> {
         unsafe {

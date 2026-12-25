@@ -1,3 +1,6 @@
+pub mod sym;
+
+use crate::sym::{Image, Symbolizer};
 use anyhow::{Result, anyhow};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, OnceLock};
@@ -5,25 +8,7 @@ use std::thread::JoinHandle;
 #[allow(unused)]
 use windows::Win32::Foundation::{CloseHandle, ERROR_WMI_ALREADY_ENABLED, HANDLE, LUID};
 use windows::Win32::Security::*;
-use windows::Win32::System::Diagnostics::Debug::{
-    IMAGEHLP_LINEW64, SYM_LOAD_FLAGS, SYMBOL_INFO, SYMOPT_CASE_INSENSITIVE, SYMOPT_DEFERRED_LOADS,
-    SYMOPT_LOAD_LINES, SYMOPT_UNDNAME, SymCleanup, SymFromAddr, SymGetLineFromAddrW64,
-    SymInitializeW, SymLoadModuleExW, SymSetOptions,
-};
-use windows::Win32::System::Diagnostics::Etw::{
-    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
-    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_HEADER_EXT_TYPE_PMC_COUNTERS, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_CSWITCH,
-    EVENT_TRACE_FLAG_DISPATCHER, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_FLAG_SYSTEMCALL, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
-    EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
-    PROFILE_SOURCE_INFO, ProcessTrace, SYSTEM_PROFILE_KW_GENERAL, SYSTEM_PROFILE_KW_PMC_PROFILE,
-    StartTraceW, SystemProfileProviderGuid, TRACE_LEVEL_INFORMATION, TRACE_PROFILE_INTERVAL,
-    TracePmcCounterListInfo, TracePmcEventListInfo, TraceProfileSourceConfigInfo,
-    TraceProfileSourceListInfo, TraceQueryInformation, TraceSampledProfileIntervalInfo,
-    TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
-};
+use windows::Win32::System::Diagnostics::Etw::*;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -126,7 +111,6 @@ const IMAGE_LOAD: GUID = GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518)
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 // https://learn.microsoft.com/en-us/windows/win32/etw/stackwalk
 const STACK_WALK: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
-#[allow(unused)]
 // https://www.geoffchappell.com/studies/windows/km/ntoskrnl/inc/api/ntwmi/wmi_trace_packet/hookid.htm
 const HEAP: GUID = GUID::from_u128(0x222962AB_6180_4B88_A825_346B75F2A24A);
 
@@ -141,20 +125,38 @@ const SESSION_NAME: [u16; 20] = const {
     utf16
 };
 
+#[inline]
+fn utf16_at(data: *const u8, offset: usize, len: usize) -> String {
+    unsafe {
+        let n = len.saturating_sub(offset) / 2;
+        let p = data.add(offset) as *const u16;
+        // read the UTF-16 units until we hit a null terminator
+        let units = (0..n)
+            .map(|i| p.add(i).read_unaligned())
+            .take_while(|&c| c != 0);
+
+        let mut str = String::with_capacity(n.saturating_mul(3));
+        for c in char::decode_utf16(units) {
+            str.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        str.shrink_to_fit();
+        str
+    }
+}
+
 pub fn stats_flags() -> EVENT_TRACE_FLAG {
     EVENT_TRACE_FLAG_PROCESS
         | EVENT_TRACE_FLAG_THREAD
         | EVENT_TRACE_FLAG_CSWITCH
         | EVENT_TRACE_FLAG_SYSTEMCALL
 }
-
 pub fn thread_flags() -> EVENT_TRACE_FLAG {
     EVENT_TRACE_FLAG_PROCESS
         | EVENT_TRACE_FLAG_THREAD
         | EVENT_TRACE_FLAG_CSWITCH
         | EVENT_TRACE_FLAG_DISPATCHER
+        | EVENT_TRACE_FLAG_IMAGE_LOAD
 }
-
 pub fn sample_flags() -> EVENT_TRACE_FLAG {
     // https://learn.microsoft.com/en-us/windows/win32/etw/system-providers
     // https://gist.github.com/pr8x/3ec386865b1d613366faf23bd7b17221
@@ -163,8 +165,11 @@ pub fn sample_flags() -> EVENT_TRACE_FLAG {
     // why? it's historical... 😭
     EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD
 }
+pub fn memory_flags() -> EVENT_TRACE_FLAG {
+    EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_IMAGE_LOAD
+}
 
-pub fn enable_system_profile_privilege() -> Result<()> {
+fn enable_system_profile_privilege() -> Result<()> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(
@@ -194,7 +199,7 @@ pub fn enable_system_profile_privilege() -> Result<()> {
     Ok(())
 }
 
-#[inline(always)]
+#[inline]
 // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties
 pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     let session_name = SESSION_NAME;
@@ -223,34 +228,8 @@ pub fn build_event_props(flags: EVENT_TRACE_FLAG) -> Vec<u64> {
     buf
 }
 
-pub fn start(flags: EVENT_TRACE_FLAG) -> Result<CONTROLTRACE_HANDLE> {
-    // remove a leftover session from a crashed run if any
-    let session_name = SESSION_NAME;
-    // EVENT_TRACE_PROPERTIES(0) means no flags enabled, used like a placeholder
-    let mut old = build_event_props(EVENT_TRACE_FLAG(0));
-    unsafe {
-        let _ = ControlTraceW(
-            CONTROLTRACE_HANDLE::default(),
-            PCWSTR(session_name.as_ptr()),
-            old.as_mut_ptr().cast(),
-            EVENT_TRACE_CONTROL_STOP,
-        );
-    }
-    let mut new = build_event_props(flags);
-    let mut h = CONTROLTRACE_HANDLE::default();
-    unsafe {
-        StartTraceW(
-            &mut h,
-            PCWSTR(session_name.as_ptr()),
-            new.as_mut_ptr().cast(),
-        )
-        .ok()?
-    };
-    Ok(h)
-}
-
 #[inline]
-pub fn configure_pmc(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
+pub fn configure_pmc_event(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
     // attach the PMC counters to cswtich events associated with thread only
     // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-classic_event_id
     let ev = CLASSIC_EVENT_ID {
@@ -286,7 +265,6 @@ pub fn configure_pmc(h: CONTROLTRACE_HANDLE, pmcs: &[PmcSource]) -> Result<()> {
 
     Ok(())
 }
-
 #[inline]
 pub fn configure_sampling_event(
     h: CONTROLTRACE_HANDLE,
@@ -394,7 +372,57 @@ pub fn configure_sampling_event(
 
     Ok(())
 }
+#[inline]
+pub fn configure_memory_event(h: CONTROLTRACE_HANDLE) -> Result<()> {
+    // attach stack tracing to heap events, so that we can get call stacks for memory operation
+    // opcode=33 for heap alloc events
+    // opcode=34 for heap free events
+    // https://learn.microsoft.com/da-dk/windows/win32/memory/memory-management-tracing-events
+    // https://github.com/microsoft/perfview/blob/main/src/TraceEvent/Parsers/kerneltraceeventparser.mof
+    let ids = [33, 34].map(|t| CLASSIC_EVENT_ID {
+        EventGuid: HEAP,
+        Type: t,
+        Reserved: [0; 7],
+    });
+    unsafe {
+        TraceSetInformation(
+            h,
+            TraceStackTracingInfo,
+            ids.as_ptr().cast(),
+            size_of_val(&ids) as u32,
+        )
+        .ok()?;
+    }
+    Ok(())
+}
 
+pub fn start(flags: EVENT_TRACE_FLAG) -> Result<CONTROLTRACE_HANDLE> {
+    enable_system_profile_privilege()?;
+
+    // remove a leftover session from a crashed run if any
+    let session_name = SESSION_NAME;
+    // EVENT_TRACE_PROPERTIES(0) means no flags enabled, used like a placeholder
+    let mut old = build_event_props(EVENT_TRACE_FLAG(0));
+    unsafe {
+        let _ = ControlTraceW(
+            CONTROLTRACE_HANDLE::default(),
+            PCWSTR(session_name.as_ptr()),
+            old.as_mut_ptr().cast(),
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+    let mut new = build_event_props(flags);
+    let mut h = CONTROLTRACE_HANDLE::default();
+    unsafe {
+        StartTraceW(
+            &mut h,
+            PCWSTR(session_name.as_ptr()),
+            new.as_mut_ptr().cast(),
+        )
+        .ok()?
+    };
+    Ok(h)
+}
 pub fn consume(
     ctx: *mut core::ffi::c_void,
     event_callback: unsafe extern "system" fn(*mut EVENT_RECORD),
@@ -412,8 +440,9 @@ pub fn consume(
             Context: ctx_addr as *mut core::ffi::c_void,
             ..Default::default()
         };
-        log.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+            | PROCESS_TRACE_MODE_EVENT_RECORD
+            | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         log.Anonymous2.EventRecordCallback = Some(event_callback);
 
         // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-opentracew
@@ -439,7 +468,6 @@ pub fn consume(
     }
     Ok(worker)
 }
-
 pub fn stop(h: CONTROLTRACE_HANDLE) -> Result<()> {
     let mut buf = build_event_props(EVENT_TRACE_FLAG(0));
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
@@ -661,6 +689,7 @@ pub struct ThreadCtx {
     end_ts: Option<i64>,
     event_records: Vec<ThreadEvent>,
     ready_events: u64,
+    images: Vec<Image>,
 }
 
 impl Default for ThreadCtx {
@@ -675,6 +704,7 @@ impl Default for ThreadCtx {
             end_ts: None,
             event_records: Vec::with_capacity(11648),
             ready_events: 0,
+            images: Vec::with_capacity(11648),
         }
     }
 }
@@ -684,7 +714,7 @@ impl Default for ThreadCtx {
 #[rustfmt::skip]
 enum ThreadEvent {
     // thread started
-    Start { ts: i64, tid: u32, addr: u64 }, // TODO: use start_addr for symbol resolution later (need imageload event also)
+    Start { ts: i64, tid: u32, addr: u64 },
     // thread ended
     End { ts: i64, tid: u32 },
     // tid was made runnable (woken up i.e. made runnable and is waiting for CPU)
@@ -694,7 +724,6 @@ enum ThreadEvent {
     // to see that event if is relevant to our target process
     Switch { ts: i64, cpu: u16, new: u32, old: u32, old_state: u8, old_reason: u8, new_target: bool, old_target: bool },
 }
-
 impl ThreadEvent {
     #[inline]
     fn timestamp(&self) -> i64 {
@@ -706,7 +735,6 @@ impl ThreadEvent {
         }
     }
 }
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[rustfmt::skip]
@@ -717,7 +745,6 @@ enum ThreadState {
     Terminated = 4, Waiting = 5,
     Transition = 6, DeferredReady = 7
 }
-
 impl ThreadState {
     #[inline]
     #[rustfmt::skip]
@@ -832,8 +859,32 @@ pub struct ThreadResult {
     pub wall_time: i64,
     pub cpu_busy: FxHashMap<u16, i64>, // total time spent running threads on each CPU
     pub threads_stats: Vec<ThreadStats>,
+    pub target_images: Vec<Image>,
     pub woke_without_ready: u64,
     pub inconsistent_events: u64,
+}
+
+impl ThreadResult {
+    pub fn sym_start_addr(
+        &self,
+        ip: u64,
+        target_name: &str,
+        mut sym: Option<&mut Symbolizer>,
+    ) -> Result<String> {
+        if let Some((module, offset)) = find_module(ip, &self.target_images) {
+            if module.eq_ignore_ascii_case(target_name)
+                && let Some(sym) = sym.as_mut()
+                && let Ok((Some(func), _)) = sym.lookup(ip)
+            {
+                return Ok(func);
+            }
+            return Ok(format!("{module}+{offset:#x}"));
+        }
+        if ip >= 0xFFFF_8000_0000_0000 {
+            return Ok("<kernel>".to_string());
+        }
+        Ok("<unknown>".to_string())
+    }
 }
 
 impl ThreadCtx {
@@ -989,11 +1040,19 @@ impl ThreadCtx {
         // dbg!(stats.inconsistent_events);
         // dbg!(stats.inconsistent_events);
 
+        let mut target_images: Vec<Image> = self
+            .images
+            .into_iter()
+            .filter(|img| img.pid == target_pid)
+            .collect();
+        target_images.sort_unstable_by_key(|img| img.base);
+
         Ok(ThreadResult {
             freq,
             wall_time,
             cpu_busy,
             threads_stats,
+            target_images,
             woke_without_ready,
             inconsistent_events,
         })
@@ -1011,9 +1070,9 @@ pub unsafe extern "system" fn on_thread_event(rec: *mut EVENT_RECORD) {
         let ts = r.EventHeader.TimeStamp; // QPC ticks, because ClientContext = 1
         let len = r.UserDataLength as usize;
         let data = r.UserData as *const u8;
-        let u32_at = |o: usize| (data.add(o) as *const u32).read_unaligned();
-        let u64_at = |o: usize| (data.add(o) as *const u64).read_unaligned();
-        let u8_at = |o: usize| data.add(o).read();
+        let u8_at = |off: usize| data.add(off).read();
+        let u32_at = |off: usize| (data.add(off) as *const u32).read_unaligned();
+        let u64_at = |off: usize| (data.add(off) as *const u64).read_unaligned();
 
         // NOTE: kernel sends four events, which are captured
         // start/end thread: thread was created / terminated (born/kill)
@@ -1079,6 +1138,13 @@ pub unsafe extern "system" fn on_thread_event(rec: *mut EVENT_RECORD) {
                 ctx.ready_events += 1;
                 ctx.event_records.push(ThreadEvent::Ready { ts, tid });
             }
+        } else if class == IMAGE_LOAD && opcode == 10 && len >= 58 {
+            ctx.images.push(Image {
+                base: u64_at(0),
+                size: u64_at(8),
+                pid: u32_at(16),
+                name: utf16_at(data, 56, len),
+            });
         }
     }
 }
@@ -1117,30 +1183,6 @@ impl Default for SampleCtx {
 
 #[repr(C)]
 #[derive(Debug, Clone)]
-pub struct Image {
-    pid: u32,
-    base: u64,
-    size: u64,
-    name: String,
-}
-impl Image {
-    #[inline(always)]
-    pub fn short_name(&self) -> &str {
-        match self.name.rsplit('\\').next() {
-            Some(name) => name,
-            None => self.name.as_str(),
-        }
-    }
-    #[inline(always)]
-    pub fn base_addr(&self) -> u64 {
-        self.base
-    }
-    #[inline(always)]
-    pub fn size_bytes(&self) -> u64 {
-        self.size
-    }
-}
-
 pub struct SampleResult {
     pub hits: u64,
     pub bad_hits: u64,
@@ -1255,7 +1297,7 @@ impl SampleCtx {
             .into_iter()
             .filter(|img| img.pid == target_pid)
             .collect();
-        target_images.sort_unstable_by_key(|a| a.base);
+        target_images.sort_unstable_by_key(|img| img.base);
 
         let mut modules_offsets: FxHashMap<(String, u64), u64> =
             FxHashMap::with_capacity_and_hasher(self.addr_hits_map.len(), Default::default());
@@ -1297,99 +1339,6 @@ impl SampleCtx {
     }
 }
 
-#[repr(C)]
-pub struct Symbolizer {
-    h: HANDLE,
-    buf: Vec<u64>, // buffer for SYMBOL_INFO struct, must be aligned to 8 bytes
-}
-type SymbolInfo = (Option<String>, Option<(String, u32)>); // function name, (file name, line number)
-impl Symbolizer {
-    const MAX_SYM_NAME: usize = 8192; // 8KB
-    pub fn new(target_name: &str, target_image: &Image) -> Result<Self> {
-        unsafe {
-            let mut target_utf16: Vec<u16> = target_name.encode_utf16().collect();
-            target_utf16.push(0); // null terminator for C string
-            target_utf16.shrink_to_fit();
-
-            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symsetoptions
-            // set symbol options
-            SymSetOptions(
-                SYMOPT_DEFERRED_LOADS
-                    | SYMOPT_UNDNAME
-                    | SYMOPT_LOAD_LINES
-                    | SYMOPT_CASE_INSENSITIVE,
-            );
-            // hprocess should be unique non-zero, not some process handle
-            // just an identifier for the symbolizer instance, does not get dereferenced
-            let h = HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>());
-            SymInitializeW(h, PCWSTR::null(), false)?; // false=allowed exited process
-
-            // load target module into the symbolizer
-            // https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-symloadmoduleexw
-            let r = SymLoadModuleExW(
-                h,                               // handle process
-                None,                            // handle module file
-                PCWSTR(target_utf16.as_ptr()),   // module file name
-                PCWSTR::null(),                  // module name, dbghelp sets it
-                target_image.base,               // loaded address of dll
-                target_image.size as u32,        // dll bytes size
-                None,                            // MODLOAD_DATA, optional
-                Some(SYM_LOAD_FLAGS::default()), // flags, optional
-            );
-            if r == 0 {
-                let _ = SymCleanup(h);
-                return Err(anyhow!("failed to SymLoadModuleExW"));
-            }
-
-            let buf = vec![
-                0u64;
-                (size_of::<SYMBOL_INFO>() + Self::MAX_SYM_NAME)
-                    .div_ceil(align_of::<SYMBOL_INFO>()) // must be aligned to 8 bytes, for SYMBOL_INFO struct
-            ];
-
-            Ok(Self { h, buf })
-        }
-    }
-    #[inline(always)]
-    pub fn lookup(&mut self, addr: u64) -> Result<SymbolInfo> {
-        let (mut func, mut file_line) = (None, None);
-        unsafe {
-            let syms = self.buf.as_mut_ptr() as *mut SYMBOL_INFO;
-            (*syms).SizeOfStruct = size_of::<SYMBOL_INFO>() as u32;
-            (*syms).MaxNameLen = Self::MAX_SYM_NAME as u32;
-            // (*syms).Address = addr;
-
-            let mut displ = 0u64;
-            if SymFromAddr(self.h, addr, Some(&mut displ), syms).is_ok() {
-                func = Some(
-                    std::ffi::CStr::from_ptr((*syms).Name.as_ptr().cast())
-                        .to_string_lossy()
-                        .to_string(),
-                );
-            }
-
-            let mut line = IMAGEHLP_LINEW64 {
-                SizeOfStruct: size_of::<IMAGEHLP_LINEW64>() as u32,
-                ..Default::default()
-            };
-
-            let mut displ_line = 0u32;
-            if SymGetLineFromAddrW64(self.h, addr, &mut displ_line, &mut line).is_ok() {
-                file_line = Some((line.FileName.to_string()?, line.LineNumber));
-            }
-        }
-
-        Ok((func, file_line))
-    }
-}
-impl Drop for Symbolizer {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SymCleanup(self.h);
-        }
-    }
-}
-
 #[inline(always)]
 #[allow(clippy::missing_safety_doc)]
 // https://learn.microsoft.com/en-us/windows/win32/etw/sampledprofile
@@ -1402,22 +1351,6 @@ pub unsafe extern "system" fn on_sample_event(rec: *mut EVENT_RECORD) {
         let data = r.UserData as *const u8;
         let u32_at = |offset: usize| (data.add(offset) as *const u32).read_unaligned();
         let u64_at = |offset: usize| (data.add(offset) as *const u64).read_unaligned();
-        let utf16_at = |data: *const u8, offset: usize, len: usize| -> String {
-            let n = len.saturating_sub(offset) / 2;
-            let p = data.add(offset) as *const u16;
-            // read the UTF-16 units until we hit a null terminator
-            let units = (0..n)
-                .map(|i| p.add(i).read_unaligned())
-                .take_while(|&c| c != 0);
-
-            let mut str = String::with_capacity(n.saturating_mul(3));
-            for c in char::decode_utf16(units) {
-                str.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
-            }
-            str.shrink_to_fit();
-            str
-        };
-
         if class == PROCESS && opcode == 1 {
             let (pid, parent_pid) = (u32_at(8), u32_at(12));
             if parent_pid == std::process::id() {
