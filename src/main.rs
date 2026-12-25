@@ -4,12 +4,11 @@ use comfy_table::{Attribute, Cell, CellAlignment, ContentArrangement, Table};
 use std::ffi::OsString;
 
 use comfy_table::presets::NOTHING;
-use ember::{
-    SampleCtx, SessionDropGuard, StatsCtx, ThreadCtx, available_pmcs,
-    enable_system_profile_privilege, resolve_pmcs,
-};
+use ember::sym::{Image, Symbolizer};
+use ember::{SampleCtx, SessionDropGuard, StatsCtx, ThreadCtx, available_pmcs, resolve_pmcs};
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,7 +72,9 @@ fn main() -> Result<()> {
             );
         }
         _ => {
-            return Err(anyhow!("invalid subcommand: must be 'stats/sample/help'"));
+            return Err(anyhow!(
+                "invalid subcommand: must be 'stats/sample/thread/help'"
+            ));
         }
     }
 
@@ -85,15 +86,14 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let spinner_handle = start_spinner(Arc::clone(&flag));
 
     let pmcs = resolve_pmcs(&available_pmcs()?)?;
-    let ctx = Box::into_raw(Box::new(StatsCtx::default()));
 
-    enable_system_profile_privilege()?;
+    let ctx = Box::into_raw(Box::new(StatsCtx::default()));
     let session_h = ember::start(ember::stats_flags())?;
     let _session_g = SessionDropGuard(session_h);
-    ember::configure_pmc(session_h, &pmcs)?;
+
+    ember::configure_pmc_event(session_h, &pmcs)?;
 
     let consumer = ember::consume(ctx.cast(), ember::on_stats_event)?;
-
     let mut target_process = spawn_target(&target_exe, args)?;
     let target_pid = target_process.id();
     let target_h = open_process(target_pid)?;
@@ -150,7 +150,6 @@ fn thread(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
     let spinner_handle = start_spinner(Arc::clone(&flag));
 
     let ctx = Box::into_raw(Box::new(ThreadCtx::default()));
-    enable_system_profile_privilege()?;
     let session_h = ember::start(ember::thread_flags())?;
     let _session_g = SessionDropGuard(session_h);
 
@@ -234,27 +233,15 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
 
     let pmcs = available_pmcs()?;
     let ctx = Box::into_raw(Box::new(SampleCtx::default()));
-
-    enable_system_profile_privilege()?;
     let session_h = ember::start(ember::sample_flags())?;
     let _session_g = SessionDropGuard(session_h);
+
     ember::configure_sampling_event(session_h, &pmcs, event)?; // all default settings, I think, trust me
     // no change needed later, so fck it
 
     let consumer = ember::consume(ctx.cast(), ember::on_sample_event)?;
-
     let mut target_process = spawn_target(&target_exe, args)?;
     let target_pid = target_process.id();
-    let target_exe_path = unsafe {
-        // don't run destructors on this handle, we don't own it
-        let h = HANDLE(target_process.as_raw_handle() as _);
-
-        let mut buf = vec![0u16; 32768];
-        let mut len = buf.len() as u32;
-        QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)?;
-        String::from_utf16_lossy(&buf[..len as usize])
-    };
-
     target_process.wait()?;
 
     ember::stop(session_h)?;
@@ -270,31 +257,17 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
     let target_images = &result.target_images; // all loaded images in the target process
 
     // find full exe path and name for symbolization
-    let target_name = std::path::Path::new(&target_exe_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .ok_or_else(|| anyhow!("failed to get target executable name"))?;
-    let target_image = target_images
-        .iter()
-        .find(|i| i.short_name().eq_ignore_ascii_case(&target_name));
-
-    let mut sym = target_image.and_then(|img| {
-        ember::Symbolizer::new(&target_exe_path, img)
-            .map_err(|e| eprintln!("unable to find symbols for {target_name}: {e}"))
-            .ok()
-    });
-    // let sym: Option<ember::Symbolizer> = None;
-
-    let short_path = |path: &str| -> String {
-        let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
-
-        match parts.len() {
-            0 => path.to_string(),
-            1 => parts[0].to_string(),
-            2 => format!("{}/{}", parts[0], parts[1]),
-            n => format!(".../{}/{}/{}", parts[n - 3], parts[n - 2], parts[n - 1]),
+    // this is just for string parsing, image.name is already the full path
+    // we extract short name for comparison with modules_info.module
+    let target_image = target_filename(&target_exe.to_string_lossy());
+    let mut sym = match sym_for(target_images, &target_image) {
+        Some(s) => Some(s),
+        None => {
+            eprintln!("unable to find symbols for {target_image}");
+            None
         }
     };
+    // let sym: Option<ember::Symbolizer> = None;
 
     flag.store(true, Ordering::Relaxed); // stop spinner
     let _ = spinner_handle.join();
@@ -324,8 +297,8 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
     for (module, offset, hits) in modules_info.iter().take(LIMIT) {
         let (func, file_line) = match (sym.as_mut(), target_image) {
             // if symbolizer is available and the module matches the target exe, try to resolve the symbol
-            (Some(s), Some(img)) if module.eq_ignore_ascii_case(&target_name) => {
-                s.lookup(img.base_addr() + offset).unwrap_or((None, None))
+            (Some(s), Some(img)) if module.eq_ignore_ascii_case(&target_image) => {
+                s.lookup(img.base + offset).unwrap_or((None, None))
             }
             // fallback to raw sites and modules with offsets
             _ => (None, None),
@@ -345,7 +318,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
             ),
             Cell::new(
                 file_line
-                    .map(|(file, line)| format!("{}:{}", short_path(&file), line))
+                    .map(|(file, line)| format!("{}:{}", shorten_path(&file), line))
                     .unwrap_or_else(|| "<unavailable>".to_string()),
             ),
         ]);
@@ -360,7 +333,7 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
         println!("... and {} more samples", modules_info.len() - LIMIT);
     }
 
-    let funcs = &result.aggregate_stacksamples(&target_name, sym.as_mut());
+    let funcs = &result.aggregate_stacksamples(&target_image, sym.as_mut());
     let stack_total: u64 = funcs.iter().map(|(_, _, self_hits)| *self_hits).sum();
 
     let mut table = build_format_table(vec![
@@ -395,6 +368,23 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
     Ok(())
 }
 
+fn memory(target: OsString, args: Vec<OsString>) -> Result<()> {
+    Ok(())
+}
+
+fn target_filename(p: &str) -> String {
+    match p.rfind(['\\', '/']) {
+        Some(i) => p[i + 1..].to_string(),
+        None => p.to_string(),
+    }
+}
+
+fn sym_for(imgs: &[Image], target_img: &str) -> Option<Symbolizer> {
+    imgs.iter()
+        .find(|img| img.short_name().eq_ignore_ascii_case(target_img))
+        .and_then(|img| Symbolizer::new(img).ok())
+}
+
 fn spawn_target(target_exe: &OsString, args: Vec<OsString>) -> Result<Child> {
     let p = Command::new(target_exe)
         .args(args)
@@ -402,6 +392,16 @@ fn spawn_target(target_exe: &OsString, args: Vec<OsString>) -> Result<Child> {
         .spawn()
         .map_err(|e| anyhow!("failed to spawn target process: {:?}", e))?;
     Ok(p)
+}
+
+fn shorten_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
+    match parts.len() {
+        0 => path.to_string(),
+        1 => parts[0].to_string(),
+        2 => format!("{}/{}", parts[0], parts[1]),
+        n => format!(".../{}/{}/{}", parts[n - 3], parts[n - 2], parts[n - 1]),
+    }
 }
 
 fn start_spinner(stop_flag: Arc<AtomicBool>) -> JoinHandle<Result<()>> {
