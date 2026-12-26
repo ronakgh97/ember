@@ -7,18 +7,12 @@ use comfy_table::presets::NOTHING;
 use ember::sym::{Image, Symbolizer};
 use ember::{SampleCtx, SessionDropGuard, StatsCtx, ThreadCtx, available_pmcs, resolve_pmcs};
 use std::io::Write;
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
-    QueryFullProcessImageNameW,
-};
-use windows::core::PWSTR;
+use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION};
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os();
@@ -73,7 +67,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(anyhow!(
-                "invalid subcommand: must be 'stats/sample/thread/help'"
+                "invalid subcommand: must be 'stats/thread/sample/help'"
             ));
         }
     }
@@ -107,6 +101,8 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     let c = unsafe { Box::from_raw(ctx) };
     let stats = c.finalize(target_pid)?;
+    flag.store(true, Ordering::Relaxed); // stop spinner
+    let _ = spinner_handle.join();
 
     let cycles = stats.cycles;
     let instructions = stats.instructions;
@@ -127,9 +123,6 @@ fn stats(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     let cswitches = stats.cswitches;
     let tmigrations = stats.tmigrations;
-
-    flag.store(true, Ordering::Relaxed); // stop spinner
-    let _ = spinner_handle.join();
 
     println!("instruction/cycle: {ipc:.2}");
     println!("branch/instruction: {bpi:.2}");
@@ -168,27 +161,42 @@ fn thread(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
 
     let c = unsafe { Box::from_raw(ctx) };
     let stats = c.finalize(target_pid)?;
+    flag.store(true, Ordering::Relaxed);
+    let _ = spinner_handle.join();
 
-    let cpu_busy = stats.cpu_busy; // cpu -> busy time in ticks
+    let cpu_busy = &stats.cpu_busy; // cpu -> busy time in ticks
 
     let system_qc = stats.freq as f64;
     let clock_time = stats.wall_time as f64 / system_qc; // in seconds
     let cpu_time = cpu_busy.values().sum::<i64>() as f64 / system_qc;
     let parallelism = cpu_time / clock_time;
-    let threads = stats.threads_stats;
+    let threads = &stats.threads_stats;
+    let non_idle_threads = stats
+        .threads_stats
+        .iter()
+        .filter(|t| t.on_cpu_for as f64 / stats.wall_time as f64 > 0.02)
+        .count();
+    let parallelism_eff = parallelism / non_idle_threads as f64;
+    let target_images = &stats.target_images;
 
-    flag.store(true, Ordering::Relaxed);
-    let _ = spinner_handle.join();
+    let target_image = target_filename(&target_exe.to_string_lossy());
+    let mut sym = match sym_for(target_images, &target_image) {
+        Some(s) => Some(s),
+        None => {
+            eprintln!("unable to find symbols for {target_image}");
+            None
+        }
+    };
 
     let mut table = build_format_table(vec![
         header_cell("thread id", CellAlignment::Right),
         header_cell("migrations", CellAlignment::Right),
         header_cell("cpu time(s)", CellAlignment::Right),
         header_cell("cpu util%", CellAlignment::Right),
-        header_cell("run time(s)", CellAlignment::Right),
+        header_cell("avg runtime(s)", CellAlignment::Right),
         header_cell("wait time(s)", CellAlignment::Right),
-        header_cell("longest wait(s)", CellAlignment::Center),
-        header_cell("start address", CellAlignment::Center),
+        header_cell("longest wait(s)", CellAlignment::Left),
+        header_cell("start location", CellAlignment::Left),
     ]);
 
     for t in threads.iter() {
@@ -206,6 +214,8 @@ fn thread(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
             .map(|(i, &time)| (time as f64 / system_qc, ember::wait_reason(i)))
             .unwrap_or((0.0, "Unknown".to_string()));
 
+        let start_location = stats.sym_start_addr(t.start_addr, &target_image, sym.as_mut())?;
+
         table.add_row(vec![
             Cell::new(thread_id).set_alignment(CellAlignment::Right),
             Cell::new(t.migrations).set_alignment(CellAlignment::Right),
@@ -214,13 +224,16 @@ fn thread(target_exe: OsString, args: Vec<OsString>) -> Result<()> {
             Cell::new(format!("{avg_runtime:.4}")).set_alignment(CellAlignment::Right),
             Cell::new(format!("{total_waiting:.4}")).set_alignment(CellAlignment::Right),
             Cell::new(format!("{longest_wait:.4} ({reason})")),
-            Cell::new(format!("{:#x}", t.start_addr)),
+            Cell::new(start_location),
         ]);
     }
 
     println!(
-        "clock time: {:.2}s \ncpu time: {:.2}s \nparallelism: {:.2}%",
-        clock_time, cpu_time, parallelism
+        "clock time: {:.2}s \ncpu time: {:.2}s \nparallelism: {:.2} \nefficiency: {:.2}%",
+        clock_time,
+        cpu_time,
+        parallelism,
+        parallelism_eff * 100.0
     );
     println!("{table}");
 
@@ -251,6 +264,8 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
 
     let c = unsafe { Box::from_raw(ctx) };
     let result = c.finalize(target_pid)?;
+    flag.store(true, Ordering::Relaxed); // stop spinner
+    let _ = spinner_handle.join();
 
     let total_hits = &result.hits; // total hits on target
     let modules_info = &result.modules_info; // modules, offset, hits, (already sorted)
@@ -268,9 +283,6 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
         }
     };
     // let sym: Option<ember::Symbolizer> = None;
-
-    flag.store(true, Ordering::Relaxed); // stop spinner
-    let _ = spinner_handle.join();
 
     const LIMIT: usize = 12;
 
@@ -294,10 +306,13 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
     ]);
 
     // iter through all the samples collected, and resolve symbols if possible
+    let exe_img = target_images
+        .iter()
+        .find(|i| i.short_name().eq_ignore_ascii_case(&target_image));
     for (module, offset, hits) in modules_info.iter().take(LIMIT) {
-        let (func, file_line) = match (sym.as_mut(), target_image) {
+        let (func, file_line) = match (&mut sym, exe_img) {
             // if symbolizer is available and the module matches the target exe, try to resolve the symbol
-            (Some(s), Some(img)) if module.eq_ignore_ascii_case(&target_image) => {
+            (Some(s), Some(img)) if module.eq_ignore_ascii_case(img.short_name()) => {
                 s.lookup(img.base + offset).unwrap_or((None, None))
             }
             // fallback to raw sites and modules with offsets
@@ -365,10 +380,6 @@ fn sample(target_exe: OsString, args: Vec<OsString>, event: &str) -> Result<()> 
         println!("... and {} more samples", funcs.len() - LIMIT);
     }
 
-    Ok(())
-}
-
-fn memory(target: OsString, args: Vec<OsString>) -> Result<()> {
     Ok(())
 }
 

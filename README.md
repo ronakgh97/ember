@@ -11,66 +11,66 @@ Usage: ember <cmd> [flags...] <target-exe> [target-args...]
 Modes:
   stats - collect performance counters and system metrics
   thread - collect thread scheduling events and analyze CPU utilization
-  sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss
+  sample <events> - collect stack samples and aggregate them (events = timer/cache-miss/branch-miss)
 
 > sudo ember stats target\x86_64-pc-windows-msvc\release\examples\gemm.exe
-instruction/cycle: 3.63
+instruction/cycle: 4.14
 branch/instruction: 0.20
-llc-miss rate: 20.01%
+llc-miss rate: 13.78%
 branch-miss rate: 0.00%
-cpu-time: 10.62s (usr: 10.48s, knl: 0.14s)
-syscalls: 1906
-context switches: 6128
-thread migrations: 1892
+cpu-time: 9.28s (usr: 9.19s, knl: 0.09s)
+syscalls: 1870
+context switches: 4524
+thread migrations: 1331
 
 > sudo ember thread target\x86_64-pc-windows-msvc\release\examples\gemm.exe
-clock time: 1.93s 
-cpu time: 10.05s 
-parallelism: 5.22%
- thread id  migrations  cpu time(s)  cpu util%  run time(s)  wait time(s)        longest wait(s)        start address 
-     20144         297       1.8554      96.36       0.0040        0.0327  0.0325 (WrAlertByThreadId)  0x7ff6c2a91240 
-     21540         337       1.8544      96.31       0.0038        0.0345  0.0344 (WrAlertByThreadId)  0x7ff6c2a91240 
-     11056         415       1.8543      96.30       0.0029        0.0316  0.0314 (WrAlertByThreadId)  0x7ff6c2a91240 
-     21764         386       1.7216      89.41       0.0029        0.1621  0.1621 (WrAlertByThreadId)  0x7ff6c2a91240 
-      2364         227       1.4516      75.39       0.0042        0.4401  0.4399 (WrAlertByThreadId)  0x7ff6c2a91240 
-     26420         281       1.2793      66.44       0.0030        0.6096  0.6093 (WrAlertByThreadId)  0x7ff6c2a91240 
-     23016           7       0.0283       1.47       0.0024        1.8951  1.8943 (WrAlertByThreadId)  0x7ff6c2a9395c 
-     15460           1       0.0003       0.01       0.0001        1.9210  1.9210 (WrQueue)            0x7ffe5fe34990 
-     26096           2       0.0001       0.01       0.0000        1.9209  1.9209 (WrQueue)            0x7ffe5fe34990 
-     19404           2       0.0001       0.00       0.0000        1.9211  1.9211 (WrQueue)            0x7ffe5fe34990 
+clock time: 1.77s 
+cpu time: 9.26s 
+parallelism: 5.24 
+efficiency: 87.35%
+ thread id  migrations  cpu time(s)  cpu util%  avg runtime(s)  wait time(s)  longest wait(s)             start location          
+     17620         282       1.7224      97.48          0.0035        0.0034  0.0032 (WrAlertByThreadId)  __dyn_tls_init_callback 
+     11956         214       1.7208      97.39          0.0046        0.0114  0.0111 (WrAlertByThreadId)  __dyn_tls_init_callback 
+     26592         338       1.7201      97.35          0.0032        0.0042  0.0041 (WrAlertByThreadId)  __dyn_tls_init_callback 
+      9472         193       1.5286      86.51          0.0044        0.2020  0.2019 (WrAlertByThreadId)  __dyn_tls_init_callback 
+     19948         250       1.3533      76.59          0.0036        0.3758  0.3757 (WrAlertByThreadId)  __dyn_tls_init_callback 
+       648         166       1.1894      67.31          0.0036        0.5421  0.5421 (WrAlertByThreadId)  __dyn_tls_init_callback 
+     30280           9       0.0260       1.47          0.0016        1.7373  1.7364 (WrAlertByThreadId)  __dyn_tls_init_callback 
+     22648           0       0.0001       0.01          0.0000        1.7608  1.7608 (WrQueue)            ntdll.dll+0x24990       
+     29604           3       0.0001       0.01          0.0000        1.7607  1.7607 (WrQueue)            ntdll.dll+0x24990    
 
 > sudo ember sample timer target\x86_64-pc-windows-msvc\release\examples\gemm.exe
-total samples: 10094 (unique: 347)
+total samples: 9550 (unique: 343)
  samples  samples%  function or module+offset       file:line                      
-    4592     45.49  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:151 
-     175      1.73  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-     122      1.21  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-      97      0.96  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-      89      0.88  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-      81      0.80  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:154 
-      72      0.71  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-      71      0.70  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:151 
-      65      0.64  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-      56      0.55  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:155 
-      54      0.53  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:137 
-      53      0.53  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:137 
-... and 335 more samples
+    4029     42.19  gemm::gemm_blocked<true,true>   .../ember/examples/gemm.rs:84  
+     219      2.29  gemm::gemm_blocked<true,true>   .../ember/examples/gemm.rs:89  
+     109      1.14  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:109 
+      91      0.95  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:130 
+      83      0.87  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:132 
+      80      0.84  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:128 
+      80      0.84  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:132 
+      73      0.76  gemm::gemm_blocked<true,true>   .../ember/examples/gemm.rs:89  
+      67      0.70  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:131 
+      66      0.69  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:130 
+      56      0.59  gemm::gemm_blocked<true,true>   .../ember/examples/gemm.rs:84  
+      55      0.58  gemm::micro_kernel_4x4<true...  .../ember/examples/gemm.rs:109 
+... and 331 more samples
 
-stack samples: 10043 (unique: 27)
+stack samples: 9496 (unique: 24)
  self %  total %  function or module+offset      
-   0.07   100.00  ntdll.dll                      
-   0.00    99.96  kernel32.dll                   
-   0.00    99.71  core::ops::function::FnOnce... 
-   0.00    99.71  rayon_core::registry::Worke... 
-   0.00    99.71  std::sys::backtrace::__rust... 
-   0.00    99.71  std::sys::thread::windows::... 
-   0.01    70.62  rayon::iter::plumbing::brid... 
-  70.60    70.60  gemm::micro_kernel_4x4<true... 
-   0.00    66.18  rayon_core::job::impl$4::ex... 
-   0.00    66.14  rayon_core::join::join_cont... 
-   0.01    29.09  rayon::iter::plumbing::brid... 
-  29.07    29.07  gemm::micro_kernel_4x4<true... 
-... and 15 more samples
+   0.04   100.00  ntdll.dll                      
+   0.00    99.97  __dyn_tls_init_callback        
+   0.00    99.97  kernel32.dll                   
+   0.01    99.96  gemm::micro_kernel_4x4<true... 
+   0.00    99.72  core::ptr::drop_glue<alloc:... 
+   0.00    99.72  std::sys::io::error::window... 
+   0.00    65.19  core::str::pattern::StrSear... 
+   0.00    60.87  gemm::main                     
+  55.45    55.47  gemm::gemm_blocked<true,true>  
+  30.30    30.30  gemm::micro_kernel_4x4<true... 
+   0.00    24.77  core::fmt::num::imp::impl$1... 
+   0.00    22.66  main                           
+... and 12 more samples
 ```
 
 Few caveats?:
